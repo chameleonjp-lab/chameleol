@@ -1,7 +1,7 @@
 import { h } from './dom.js';
 import { backButton, button, toast } from './screens.js';
 import { createControls } from './controls.js';
-import { createTimeAttackResult } from './time-attack-result.js';
+import { createTimeAttackResult, createTimeAttackTop30, renderTimeAttackTop30 } from './time-attack-result.js';
 import { TimeAttackSession } from '../game/time-attack-session.js';
 import { makeDecorations, RULES_V5 } from '../rules/v1/index.js';
 import {
@@ -28,7 +28,7 @@ export function installTimeAttack(app) {
     onRecord: record => {
       if (taf.result?.id !== record.id) return;
       taf.result = record;
-      taf.repaintResult?.();
+      taf.repaintResult?.(record);
     },
   });
   taf.ready.then(() => taf.network.flush());
@@ -389,21 +389,43 @@ function prepareGame(app, store, attempt, launch, course, onCancel) {
       context.result.status = 'storage_failed';
     }
     if (disposed) return;
-    showResult(app, store);
+    showResult(app, store, { fresh: true });
     context.network.flush(true);
   }
 
   return controller;
 }
 
-function showResult(app, store) {
+function showResult(app, store, { fresh = false } = {}) {
   const context = app.timeAttack;
+  const initial = context.result;
+  if (!initial) return;
+  let screen, ranking = null;
+  const isCurrent = () => screen?.isConnected && context.result?.id === initial.id;
+  const repaint = record => {
+    if (!isCurrent()) return;
+    screen.replaceChildren(...render().childNodes);
+    if (record?.id === initial.id && record.playId === initial.playId && record.status === 'official') {
+      void ranking?.observeAcceptance(true);
+    }
+  };
+  if (fresh && initial.result.rulesVersion === CURRENT_RULES_VERSION) {
+    const repaintRanking = () => {
+      if (isCurrent()) {
+        screen.querySelector('[data-testid="ta-top30"]')?.replaceWith(renderTimeAttackTop30(ranking));
+      }
+    };
+    ranking = createTimeAttackTop30({
+      api: app.api, isCurrent, onChange: repaintRanking,
+      canAccept: Boolean(initial.playId) && initial.status !== 'official',
+    });
+  }
   const render = () => {
     const record = context.result;
     if (!record) return;
     const { status, result, bestElapsedCs, newBest, reviewRequested } = record;
     return createTimeAttackResult({
-      result, status, bestElapsedCs, newBest, reviewRequested,
+      result, status, bestElapsedCs, newBest, reviewRequested, ranking,
       onResend: () => context.network.flush(true),
       onRetry: () => startTimeAttack(app, app.nameRaw),
       onHome: () => app.showHome(),
@@ -414,12 +436,10 @@ function showResult(app, store) {
         } : undefined,
     });
   };
-  const screen = render();
-  const repaint = () => {
-    if (screen.isConnected && context.result) screen.replaceChildren(...render().childNodes);
-  };
+  screen = render();
   app.mount(screen, repaint);
   context.repaintResult = repaint;
+  void ranking?.load();
 }
 
 

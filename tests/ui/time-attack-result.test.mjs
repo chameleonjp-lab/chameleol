@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
-import { createTimeAttackResult, TIME_ATTACK_RANKING_URL } from '../../src/ui/time-attack-result.js';
+import { createTimeAttackResult, createTimeAttackTop30, TIME_ATTACK_RANKING_URL } from '../../src/ui/time-attack-result.js';
 import { t } from '../../src/i18n/i18n.js';
 import { CURRENT_RULES_VERSION } from '../../src/rules/time-attack/v1/index.js';
 
@@ -107,4 +107,77 @@ test('a rejected result with a review already requested cannot request it again'
   });
   assert.equal(part(el, 'ta-request-review'), null);
   assert.equal(part(el, 'ta-result-status').textContent, t('ta.status.rejected'));
+});
+
+test('all-colors result renders server ranks and names as text without changing share or link', () => {
+  const result = { ...finish(35001), clearedCount: 20, rulesVersion: CURRENT_RULES_VERSION };
+  const ranking = { state: { status: 'ready', rows: [
+    { position: 1, rank: 1, name: '<strong>Board player</strong>', elapsedCs: 3501, family: 'all' },
+    { position: 2, rank: 1, name: 'Other runner', elapsedCs: 3501, family: 'all' },
+  ] } };
+  const el = resultView({ result, status: 'official', ranking });
+  const board = part(el, 'ta-top30');
+  const rows = [...board.querySelectorAll('.rank-row')];
+  assert.deepEqual(rows.map(row => row.getAttribute('data-rank')), ['1', '1']);
+  assert.equal(rows[0].querySelector('.rank-name').textContent, '<strong>Board player</strong>');
+  assert.equal(rows[0].querySelector('.rank-name strong'), null);
+  assert.equal(part(el, 'ta-ranking').getAttribute('href'), TIME_ATTACK_RANKING_URL);
+  assert.equal(el.querySelector('form input[name="text"]').value, 'タイムアタックモード (全色・20棟)\n記録：0分35秒01\n#カメレオる');
+});
+
+test('inline ranking retry does not use the result resubmit handler', () => {
+  const result = { ...finish(35001), clearedCount: 20, rulesVersion: CURRENT_RULES_VERSION };
+  const actions = [];
+  const ranking = { state: { status: 'error', rows: [] }, load(opts) { actions.push(opts); } };
+  const el = resultView({ result, ranking, status: 'retryable_failed', onResend: () => actions.push('resend') });
+  assert.equal(part(el, 'ta-top30-status').textContent, t('ranking.error'));
+  part(el, 'ta-top30-retry').click();
+  assert.deepEqual(actions, [{ retry: true }]);
+});
+
+test('public Top30 request is bounded, ignores next-page token, and discards an old screen response', async () => {
+  let current = true, resolve;
+  const calls = [];
+  const ranking = createTimeAttackTop30({
+    api: {
+      configured: true,
+      get(...args) { calls.push(args); return new Promise(value => { resolve = value; }); },
+    },
+    isCurrent: () => current,
+    onChange() {},
+  });
+  const load = ranking.load();
+  await ranking.load();
+  assert.deepEqual(calls, [['time-attack-ranking', { course: 'all', limit: 30 }]]);
+  current = false;
+  resolve({ course: 'all', version: 7, rows: [], nextAfter: 30 });
+  await load;
+  assert.deepEqual(ranking.state.rows, []);
+  assert.notEqual(ranking.state.status, 'empty');
+  assert.equal(calls.length, 1);
+});
+
+test('official status refreshes the same mounted named result once, superseding the initial read', async () => {
+  const reads = [];
+  const ranking = createTimeAttackTop30({
+    api: {
+      configured: true,
+      get() { return new Promise(resolve => reads.push(resolve)); },
+    },
+    isCurrent: () => true,
+    onChange() {},
+    canAccept: true,
+  });
+  const old = ranking.load();
+  await ranking.observeAcceptance(false);
+  assert.equal(reads.length, 1);
+  const confirm = ranking.observeAcceptance(true);
+  await ranking.observeAcceptance(true);
+  assert.equal(reads.length, 2);
+  reads[1]({ course: 'all', version: 8, rows: [{ position: 1, rank: 1, name: 'new', elapsedCs: 1600, family: 'all' }] });
+  await confirm;
+  reads[0]({ course: 'all', version: 7, rows: [] });
+  await old;
+  assert.equal(ranking.state.rows[0].name, 'new');
+  assert.equal(ranking.state.status, 'ready');
 });
