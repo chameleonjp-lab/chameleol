@@ -24,7 +24,15 @@ export class TimeAttackMemoryStore {
     const run = this.tables.runs.get('time-attack');
     if (run && run.ownerEpoch > attempt.ownerEpoch) throw new StaleTimeAttackWriter();
     this.tables.runs.set('time-attack', { id: 'time-attack', ...attempt, launchId: launch.id });
-    this.tables.launches.set(launch.id, structuredClone(launch));
+  }
+
+  async activate(launch, attempt, signal) {
+    if (signal?.aborted) throw signal.reason;
+    const run = this.tables.runs.get('time-attack');
+    if (run?.attemptId !== attempt.attemptId || run.ownerEpoch !== attempt.ownerEpoch || run.launchId !== launch.id) {
+      throw new StaleTimeAttackWriter();
+    }
+    if (!this.tables.launches.has(launch.id)) this.tables.launches.set(launch.id, structuredClone(launch));
     this.tables.starts.delete(attempt.attemptId);
   }
 

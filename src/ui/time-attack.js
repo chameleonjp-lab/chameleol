@@ -47,11 +47,11 @@ function showMatch(stat, units, show = true) {
 
 function requestRunLock() {
   const locks = globalThis.navigator?.locks;
-  if (!locks) return Promise.resolve(() => {});
+  if (!locks) return Promise.resolve({ release: () => {}, exclusive: false });
   return new Promise((resolve, reject) => {
     locks.request('kamereoru-time-attack-run', { ifAvailable: true }, lock => {
       if (!lock) return resolve(null);
-      return new Promise(release => resolve(release));
+      return new Promise(release => resolve({ release, exclusive: true }));
     }).catch(reject);
   });
 }
@@ -138,8 +138,20 @@ export function startTimeAttack(app, rawName) {
       signal.throwIfAborted();
       const store = allowMemory ? context.memory : context.store;
       if (!store) { failedView = 'ta.storageFailed'; return; }
-      release = await requestRunLock();
-      if (!release) { failedView = 'ta.activeElsewhere'; return; }
+      const lock = await requestRunLock();
+      if (!lock) { failedView = 'ta.activeElsewhere'; return; }
+      release = lock.release;
+      signal.throwIfAborted();
+      if (lock.exclusive && store.recoverPrepared) {
+        try {
+          if (await store.recoverPrepared({ exclusive: true, keepAttemptId: reservationAttempt?.attemptId })) {
+            void context.network.flush(true);
+          }
+        } catch {
+          if (!signal.aborted) failedView = 'ta.storageFailed';
+          return;
+        }
+      }
       signal.throwIfAborted();
 
       const ranked = !audienceOnly && !name.empty;
@@ -178,24 +190,38 @@ export function startTimeAttack(app, rawName) {
       // Mount under an opaque cover so the canvas can size itself before the
       // launch transaction. The preparation flow still owns cancellation.
       app.taPreparation = null;
-      stageController = prepareGame(app, store, attempt, launch, course, flow.cancel);
+      async function onVisibleEntry() {
+        if (app.taPreparation === flow) app.taPreparation = null;
+        try {
+          await store.activate(launch, attempt);
+          reservationAttempt = null;
+          reservedStore = null;
+          void context.network.flush(true);
+          return true;
+        } catch {
+          abandon();
+          if (app.taController === stageController) toast(app.layer, t('ta.storageFailed'), { kind: 'warn' });
+          return false;
+        }
+      }
+      stageController = prepareGame(app, store, attempt, launch, course, flow.cancel, onVisibleEntry);
       app.taPreparation = flow;
       await stageController.ready;
       if (document.hidden) attemptAbort.abort();
       signal.throwIfAborted();
       try {
-        await store.begin(launch, { attemptId: attempt.attemptId, ownerEpoch: attempt.ownerEpoch }, signal);
+        await store.begin(launch, { attemptId: attempt.attemptId, ownerEpoch: attempt.ownerEpoch,
+          preparedWithLock: lock.exclusive }, signal);
       } catch (error) {
         if (error instanceof StaleTimeAttackWriter) failedView = 'ta.activeElsewhere';
         else if (!signal.aborted) failedView = 'ta.storageFailed';
         return;
       }
       committed = true;
-      reservationAttempt = null;
-      reservedStore = null;
-      context.network.flush(true);
-      if (cancelled || app.taController !== stageController) return;
-      app.taPreparation = null;
+      if (cancelled || app.taController !== stageController) {
+        abandon();
+        return;
+      }
       stageController.start(release, allowMemory, signal.aborted);
       release = null;
     } catch {
@@ -211,7 +237,7 @@ export function startTimeAttack(app, rawName) {
   intro();
 }
 
-function prepareGame(app, store, attempt, launch, course, onCancel) {
+function prepareGame(app, store, attempt, launch, course, onCancel, onVisibleEntry) {
   const context = app.timeAttack;
   const session = new TimeAttackSession(course);
   const total = course.targets.length;
@@ -249,6 +275,7 @@ function prepareGame(app, store, attempt, launch, course, onCancel) {
   app.mount(screen);
   let stage, shownBuilding = null, phase, controlBuilding, raf = 0, disposed = false, finishing = false;
   let started = false, release = null, memoryOnly = false, announcedClears = 0;
+  let entry = null;
   const reduceMotion = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)');
   const controller = {
     dispose() {
@@ -259,7 +286,10 @@ function prepareGame(app, store, attempt, launch, course, onCancel) {
       release?.();
     },
     onVisibility() { if (document.hidden && started) pause(); },
-    onPageHide() { if (started) pause(); },
+    onPageHide() {
+      if (entry) pause();
+      else { onCancel(); app.showHome(); }
+    },
     start(releaseLock, volatile, wasHidden) {
       release = releaseLock;
       memoryOnly = volatile;
@@ -355,6 +385,7 @@ function prepareGame(app, store, attempt, launch, course, onCancel) {
     stage.update({ t: (position + 0.5) * STAGE_BUILDING_MS, color: view.currentColor, policeStage: 0,
       walking: !reduceMotion?.matches && view.phase === 'travel', running: !paused,
       presentation: { t: session.state.t, building: view.building, running: !paused } });
+    if (playable && !entry) entry = onVisibleEntry();
   }
 
   function playSuccess() {
@@ -373,14 +404,18 @@ function prepareGame(app, store, attempt, launch, course, onCancel) {
     cover.replaceChildren(h('p', { role: 'status' }, t('ta.preparing')));
     cover.classList.remove('ta-overlay-travel');
     cover.hidden = false;
+    if (!entry) onCancel();
+    const activated = entry ? await entry : false;
+    const ranked = activated && launch.body.ranked;
     const { history, historyTooLarge, result } = session.finish();
     let outbox = null;
-    if (history && launch.body.ranked) {
+    if (history && ranked) {
       try { outbox = await createTimeAttackUpload(history, launch); } catch { /* Keep the local record. */ }
     }
-    const limited = historyTooLarge || (history && launch.body.ranked && !outbox);
+    const limited = historyTooLarge || (history && ranked && !outbox);
     const record = { id: launch.id, destination: launch.destination, result,
-      playId: launch.body.playId, secret: launch.body.secret, finishedAt: Date.now(), status: outbox ? 'uploading' : limited ? 'too_large' : 'local_only' };
+      playId: ranked ? launch.body.playId : null, secret: ranked ? launch.body.secret : null,
+      finishedAt: Date.now(), status: outbox ? 'uploading' : limited ? 'too_large' : 'local_only' };
     context.result = record;
     try {
       const best = await store.finish({ attemptId: attempt.attemptId, ownerEpoch: attempt.ownerEpoch }, record, outbox);

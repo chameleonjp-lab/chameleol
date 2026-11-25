@@ -44,13 +44,50 @@ export async function openTimeAttackStore(indexedDB = globalThis.indexedDB) {
     remove: (name, id) => transact(db, [name], stores => stores[name].delete(id)),
 
     begin(launch, attempt, signal) {
-      return transact(db, ['starts', 'launches', 'runs'], (stores, _done, fail) => {
+      return transact(db, ['runs'], (stores, _done, fail) => {
         const owner = stores.runs.get('time-attack');
         owner.onsuccess = () => {
           if (owner.result?.ownerEpoch > attempt.ownerEpoch) return fail(new StaleTimeAttackWriter());
-          stores.runs.put({ id: 'time-attack', ...attempt, launchId: launch.id });
-          stores.launches.put(launch);
-          stores.starts.delete(attempt.attemptId);
+          stores.runs.put({ id: 'time-attack', ...attempt, launchId: launch.id, preparedWithLock: attempt.preparedWithLock === true });
+        };
+      }, signal);
+    },
+
+    recoverPrepared({ exclusive, keepAttemptId = null }) {
+      if (!exclusive) return Promise.resolve(false);
+      return transact(db, ['runs', 'starts', 'launches'], (stores, done) => {
+        const owner = stores.runs.get('time-attack');
+        owner.onsuccess = () => {
+          const run = owner.result;
+          if (run?.preparedWithLock !== true || run.attemptId === keepAttemptId) return done(false);
+          const launch = stores.launches.get(run.launchId);
+          const start = stores.starts.get(run.attemptId);
+          start.onsuccess = () => {
+            const row = start.result;
+            if (launch.result || !row || row.abandoned || row.request?.launchId !== run.launchId
+                || row.ownerEpoch !== run.ownerEpoch) return done(false);
+            stores.starts.put({ ...row, abandoned: true });
+            stores.runs.put({ ...run, recoveredBeforeEntry: true });
+            done(true);
+          };
+        };
+      });
+    },
+
+    activate(launch, attempt, signal) {
+      return transact(db, ['starts', 'launches', 'runs'], (stores, _done, fail) => {
+        const owner = stores.runs.get('time-attack');
+        owner.onsuccess = () => {
+          const run = owner.result;
+          if (run?.recoveredBeforeEntry || run?.attemptId !== attempt.attemptId ||
+              run.ownerEpoch !== attempt.ownerEpoch || run.launchId !== launch.id) {
+            return fail(new StaleTimeAttackWriter());
+          }
+          const previous = stores.launches.get(launch.id);
+          previous.onsuccess = () => {
+            if (!previous.result) stores.launches.put(launch);
+            stores.starts.delete(attempt.attemptId);
+          };
         };
       }, signal);
     },
