@@ -362,7 +362,7 @@ export class App {
 
   showHome() {
     this.session = null;
-    if (this.legacyRunStore) this.store=this.legacyRunStore;
+    if (this.store===this.guestRunStore && this.legacyRunStore) this.store=this.legacyRunStore;
     releaseResultCardResources(this.lastResult);
     releaseResultEvidence(this.lastResult); // 結果を離れる：解析を止めて、表示専用の入力を手放す
     this.disposeStage();
@@ -851,7 +851,8 @@ export class App {
     const session = new GameSession(meta);
     const captureGuest = Boolean(this.guestRunStore?.capturePlayableGuest && !name && !startRecord && !attempt.record &&
       guestStartPlan(launch,'chameleol', BATCH_GUEST_ENABLED && this.api.configured && !this.runtime.isVerification));
-    if (this.legacyRunStore) this.store = captureGuest ? this.guestRunStore : this.legacyRunStore;
+    if (captureGuest) this.store=this.guestRunStore;
+    else if (this.store===this.guestRunStore && this.legacyRunStore) this.store=this.legacyRunStore;
     let generation = 0, playing, resolveStorage;
     const capturePlayable = captureGuest ? at =>
       this.store.capturePlayableGuest(TAB_ID, generation, playId, launchId, at) : null;
@@ -947,7 +948,7 @@ export class App {
 
   resumeSaved(playId = this.savedRun?.playId) {
     if (this.startAttempt) return this.startAttempt.completion;
-    if (this.legacyRunStore) this.store=this.legacyRunStore;
+    if (this.store===this.guestRunStore && this.legacyRunStore) this.store=this.legacyRunStore;
     if (playId == null) return;
     const attempt = this.createStartAttempt();
     this.restoreRun(playId, attempt).catch(() => this.failStartAttempt(attempt));
