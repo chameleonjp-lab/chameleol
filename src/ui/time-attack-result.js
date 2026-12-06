@@ -100,10 +100,12 @@ const STATUS_KEYS = Object.freeze({
   storage_failed: 'ta.storageFailed',
 });
 
-function renderTrickyColors(colors, lang) {
-  if (!Array.isArray(colors) || !colors.length) return null;
-  const items = colors.slice(0, 3).filter(item => item && isValidHsv(item.hsv) &&
+function readTrickyColors(colors) {
+  return !Array.isArray(colors) ? [] : colors.slice(0, 3).filter(item => item && isValidHsv(item.hsv) &&
     Number.isSafeInteger(item.elapsedMs) && item.elapsedMs > 0 && Number.isInteger(item.building));
+}
+
+function renderTrickyColors(items, lang) {
   if (!items.length) return null;
   const chameleons = items.map(({ hsv, elapsedMs, building }) => {
     const portrait = h('div', { class: 'ta-tricky-portrait', 'aria-hidden': 'true' },
@@ -143,6 +145,11 @@ export function createTimeAttackResult({
   const total = timeAttackBuildingCount(result.rulesVersion);
   const time = formatTime(result.elapsedCs, lang);
   const title = cleared ? translate(titleForTime(result.elapsedCs, result.rulesVersion) ?? 'ta.cleared', { total }) : null;
+  const label = cleared ? translate('ta.clearTime', { total })
+    : translate('ta.quitSummary', { count: formatNumber(result.clearedCount, {}, lang), total });
+  const best = bestElapsedCs == null ? null : translate('ta.best', { time: formatTime(bestElapsedCs, lang) });
+  const badge = cleared && newBest ? translate('ta.newBest') : null;
+  const colors = readTrickyColors(result.trickyColors);
   const statusKey = status === 'official' && total !== TIME_ATTACK_BUILDING_COUNT ? 'ta.status.archived'
     : Object.hasOwn(STATUS_KEYS, status) ? STATUS_KEYS[status] : STATUS_KEYS.not_received;
   const action = (key, onClick, testid, className = 'btn') =>
@@ -151,22 +158,26 @@ export function createTimeAttackResult({
   return h('main', { class: 'screen result time-attack-result', 'data-testid': 'ta-result' }, [
     h('h1', { class: 'result-title' }, translate('ta.mode')),
     h('div', { class: 'time-attack-result-main' }, [
-      h('p', { class: 'time-attack-result-label' }, cleared
-        ? translate('ta.clearTime', { total })
-        : translate('ta.quitSummary', { count: formatNumber(result.clearedCount, {}, lang), total })),
+      h('p', { class: 'time-attack-result-label' }, label),
       title && h('p', { class: 'time-attack-result-title', 'data-testid': 'ta-result-title' }, title),
       h('p', { class: 'time-attack-result-time', 'data-testid': 'ta-result-time' }, time),
-      renderTrickyColors(result.trickyColors, lang),
+      renderTrickyColors(colors, lang),
     ]),
-    bestElapsedCs != null && h('p', { class: 'note' }, translate('ta.best', { time: formatTime(bestElapsedCs, lang) })),
-    cleared && newBest && h('p', { class: 'time-attack-result-new-best' }, translate('ta.newBest')),
+    best && h('p', { class: 'note' }, best),
+    badge && h('p', { class: 'time-attack-result-new-best' }, badge),
     h('p', { class: 'note', role: 'status', 'data-testid': 'ta-result-status' }, translate(statusKey)),
     status === 'retryable_failed' && onResend && action('ta.retry', onResend, 'ta-resend'),
     status === 'rejected' && !reviewRequested && onReview && action('records.requestReview', onReview, 'ta-request-review'),
     h('div', { class: 'result-actions' }, [
       action('ta.again', onRetry, 'ta-again', 'btn btn-primary'),
       h('a', { class: 'btn', href: TIME_ATTACK_RANKING_URL, 'data-testid': 'ta-ranking' }, translate('ranking.title')),
-      createTimeAttackShare(result, lang),
+      createTimeAttackShare(result, lang, {
+        mode: translate('ta.mode'), title, label, time, best, badge,
+        trickyHeading: translate('ta.trickyColors'),
+        tricky: colors.map(item => ({
+          ...item, color: hsvToHex(item.hsv), time: formatTime(centiseconds(item.elapsedMs), lang),
+        })),
+      }),
       action('ta.homeAction', onHome, 'ta-home'),
     ]),
     ranking && renderTimeAttackTop30(ranking, lang),
