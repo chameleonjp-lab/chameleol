@@ -29,7 +29,9 @@ test('result uses this run for time, title, and share even with a faster device 
   assert.equal(part(el, 'ta-result-title').textContent, '閃光の怪盗');
   assert.match(el.textContent, /端末の自己ベスト 00:31\.00/);
   assert.equal(part(el, 'ta-result-status').textContent, t('ta.status.official'));
-  assert.equal(el.querySelector('form input[name="text"]').value, 'タイムアタックモード (全色・20棟)\n記録：0分35秒01\n#カメレオる');
+  const text = el.querySelector('form input[name="text"]').value.split('\n');
+  assert.deepEqual(text.slice(0, 4), ['タイムアタックモード', '今回の20棟クリアタイム', '閃光の怪盗', '00:35.01']);
+  assert.equal(text.at(-1), '#カメレオる');
   assert.equal(part(el, 'ta-ranking').getAttribute('href'), TIME_ATTACK_RANKING_URL);
 });
 
@@ -45,7 +47,7 @@ test('title thresholds, invalid sub-15-second records, and finishes over 10 minu
   ]) {
     const el = resultView({ result: finish(milliseconds) });
     assert.equal(part(el, 'ta-result-title')?.textContent ?? null, title, String(milliseconds));
-    assert.equal(Boolean(part(el, 'ta-share')), title !== null, String(milliseconds));
+    assert.ok(part(el, 'ta-share'), String(milliseconds));
   }
 });
 
@@ -57,7 +59,7 @@ test('a 10-second clear gets its fastest title, while archived results remain on
   assert.equal(part(retired, 'ta-result-status').textContent, t('ta.status.archived'));
 });
 
-test('quit records offer ranking and retry but no clear title or share', () => {
+test('quit records can share the partial result without claiming a clear title', () => {
   let retries = 0;
   let homes = 0;
   const el = resultView({
@@ -69,7 +71,9 @@ test('quit records offer ranking and retry but no clear title or share', () => {
   assert.match(el.textContent, /途中終了・12 \/ 30棟クリア/);
   assert.equal(part(el, 'ta-result-time').textContent, '00:21.45');
   assert.equal(part(el, 'ta-result-title'), null);
-  assert.equal(part(el, 'ta-share'), null);
+  assert.ok(part(el, 'ta-share'));
+  const shared = el.querySelector('form input[name="text"]').value.split('\n');
+  assert.deepEqual(shared, ['タイムアタックモード', '途中終了・12 / 30棟クリア', '00:21.45', '#カメレオる']);
   assert.equal(part(el, 'ta-result-status').textContent, t('ta.status.noRank'));
   part(el, 'ta-again').click();
   part(el, 'ta-home').click();
@@ -122,7 +126,9 @@ test('all-colors result renders server ranks and names as text without changing 
   assert.equal(rows[0].querySelector('.rank-name').textContent, '<strong>Board player</strong>');
   assert.equal(rows[0].querySelector('.rank-name strong'), null);
   assert.equal(part(el, 'ta-ranking').getAttribute('href'), TIME_ATTACK_RANKING_URL);
-  assert.equal(el.querySelector('form input[name="text"]').value, 'タイムアタックモード (全色・20棟)\n記録：0分35秒01\n#カメレオる');
+  const text = el.querySelector('form input[name="text"]').value.split('\n');
+  assert.deepEqual(text.slice(0, 4), ['タイムアタックモード', '今回の20棟クリアタイム', '閃光の怪盗', '00:35.01']);
+  assert.equal(text.at(-1), '#カメレオる');
 });
 
 test('inline ranking retry does not use the result resubmit handler', () => {

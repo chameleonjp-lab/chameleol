@@ -228,11 +228,43 @@ test('time attack plays 20 centered walls with immediate transitions, brightness
     }));
     assert.equal(boxes.length, 3);
     assert.ok(boxes.every((box, i) => box.top === boxes[0].top && box.left >= (boxes[i - 1]?.right ?? 0)));
-    const share = await openXShare(page, 'ta-share');
-    assert.equal(share.searchParams.get('url'), 'https://chameleonjp-lab.github.io/chameleol/');
-    assert.deepEqual(share.searchParams.get('text').split(/\r?\n/), [
-      'タイムアタックモード (全色・20棟)', `記録：${formatTime(accepted.elapsedCs, 'ja', { share: true })}`, '#カメレオる',
+    await page.evaluate(() => {
+      globalThis.__taShare = [];
+      globalThis.__taShareMode = 'cancel';
+      Object.defineProperty(navigator, 'canShare', { configurable: true, value: payload =>
+        payload.files?.[0]?.type === 'image/png' && !(globalThis.__taShareMode === 'split' && payload.url) });
+      Object.defineProperty(navigator, 'share', { configurable: true, value: async payload => {
+        const [file] = payload.files;
+        globalThis.__taShare.push({ text: payload.text, url: payload.url, name: file.name,
+          bytes: file.size, header: [...new Uint8Array(await file.slice(0, 8).arrayBuffer())] });
+        throw new DOMException('Cancelled for this test', 'AbortError');
+      } });
+    });
+    const primaryShare = page.getByTestId('ta-share');
+    const save = page.getByTestId('ta-share-save');
+    await primaryShare.tap();
+    await page.waitForFunction(() => globalThis.__taShare.length === 1);
+    const [native] = await page.evaluate(() => globalThis.__taShare);
+    assert.equal(native.url, 'https://chameleonjp-lab.github.io/chameleol/');
+    assert.equal(native.name, 'chameleol-time-attack.png');
+    assert.ok(native.bytes > 8);
+    assert.deepEqual(native.header, [137, 80, 78, 71, 13, 10, 26, 10]);
+    assert.deepEqual(native.text.split(/\r?\n/).slice(0, 4), [
+      'タイムアタックモード', '今回の20棟クリアタイム',
+      TITLE_NAMES_JA[Number(accepted.titleId.slice(-2)) - 1], formatTime(accepted.elapsedCs),
     ]);
+    assert.equal(native.text.split(/\r?\n/).at(-1), '#カメレオる');
+    assert.equal(await save.isVisible(), false);
+    await page.evaluate(() => { globalThis.__taShareMode = 'split'; });
+    await primaryShare.tap();
+    await save.waitFor();
+    const download = page.waitForEvent('download');
+    await save.tap();
+    assert.equal((await download).suggestedFilename(), native.name);
+    const share = await openXShare(page, 'ta-share-intent');
+    assert.equal(share.searchParams.get('url'), native.url);
+    assert.equal(share.searchParams.get('text'), native.text);
+    assert.equal(await page.evaluate(() => globalThis.__taShare.length), 1);
     const { events, end } = mock.submitted();
     assert.deepEqual(events[0], { seq: 0, t: 0, kind: 'ready', building: 1 });
     assert.equal(events.filter(event => event.kind === 'travel').length, 0);
@@ -353,7 +385,8 @@ test('the three-dimensional stage fits a landscape mobile viewport and can pause
     assert.ok(await page.evaluate(() => globalThis.__taThree.targets.every(color => color.s === 0)));
     await page.getByTestId('ta-quit').tap();
     await page.getByTestId('ta-result').waitFor();
-    assert.equal(await page.getByTestId('ta-share').count(), 0);
+    assert.equal(await page.getByTestId('ta-share').count(), 1);
+    assert.equal(await page.getByTestId('ta-result-title').count(), 0);
     assert.deepEqual(env.errors, []);
   } finally {
     await env.close();
