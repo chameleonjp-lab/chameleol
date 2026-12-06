@@ -1,3 +1,4 @@
+import {guestKey, guestStartPlan, playableGuest} from './guest-start-route.js';
 import { StaleTimeAttackWriter, timeAttackBestKey } from './time-attack-memory-store.js';
 
 export const TIME_ATTACK_DB = 'kamereoru-time-attack';
@@ -8,10 +9,15 @@ const waitFor = request => new Promise((resolve, reject) => {
   request.onerror = () => reject(request.error);
 });
 
-function transact(db, names, work, signal) {
+function transact(db, names, work, signal, strict = false) {
   if (signal?.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(names, 'readwrite');
+    const tx = db.transaction(names, 'readwrite', strict ? {durability:'strict'} : undefined);
+    if (strict && tx.durability !== 'strict') {
+      tx.abort();
+      reject(new Error('strict guest start persistence unavailable'));
+      return;
+    }
     const stores = Object.fromEntries(names.map(name => [name, tx.objectStore(name)]));
     let result, error;
     const abort = () => { try { tx.abort(); } catch { /* The transaction already completed. */ } };
@@ -74,8 +80,12 @@ export async function openTimeAttackStore(indexedDB = globalThis.indexedDB) {
       });
     },
 
-    activate(launch, attempt, signal) {
-      return transact(db, ['starts', 'launches', 'runs'], (stores, _done, fail) => {
+    supportsGuestCapture: true,
+    activate(launch, attempt, signal, {captureGuest = false, playableAt} = {}) {
+      const plan = guestStartPlan(launch, 'chameleol_time_attack', captureGuest);
+      if (captureGuest && !plan) return Promise.reject(new TypeError('invalid guest start plan'));
+      const receipt = plan ? playableGuest(plan, playableAt) : null;
+      return transact(db, plan ? ['starts','launches','runs','kv'] : ['starts', 'launches', 'runs'], (stores, _done, fail) => {
         const owner = stores.runs.get('time-attack');
         owner.onsuccess = () => {
           const run = owner.result;
@@ -85,11 +95,23 @@ export async function openTimeAttackStore(indexedDB = globalThis.indexedDB) {
           }
           const previous = stores.launches.get(launch.id);
           previous.onsuccess = () => {
-            if (!previous.result) stores.launches.put(launch);
-            stores.starts.delete(attempt.attemptId);
+            if (!receipt) {
+              if (!previous.result) stores.launches.put(launch);
+              stores.starts.delete(attempt.attemptId);
+              return;
+            }
+            if (previous.result) return fail(new Error('existing launch owner may not transfer'));
+            const key=guestKey(receipt.launchId);
+            const existing=stores.kv.get(key);
+            existing.onsuccess=()=>{
+              if (existing.result) return fail(new Error('existing guest launch may not transfer'));
+              stores.kv.add({id:key,...receipt});
+              stores.runs.put({...run,guestStartOwner:'batch'});
+              stores.starts.delete(attempt.attemptId);
+            };
           };
         };
-      }, signal);
+      }, signal, Boolean(plan));
     },
 
     finish(attempt, record, outbox) {

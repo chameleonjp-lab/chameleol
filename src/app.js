@@ -1,3 +1,4 @@
+import {BATCH_GUEST_ENABLED, guestKey, guestStartPlan} from './storage/guest-start-route.js';
 // カメレオる：画面の流れと、本編・練習・保存・通信をつなぐ。
 // 本編の状態：ホーム→開始準備→初回演出（初回のみ）→進行中↔一時停止→再開カウントダウン→進行中→終了確定→終了演出→結果
 // 送信・審査の状態は画面とは別に管理し、送信待ちで次のプレイを止めない。
@@ -26,7 +27,7 @@ import { projectRunResult } from './presentation/result-card-data.js';
 import { GAME_URL, formatRunMetrics, buildHomeShareText, buildResultShareText, xShareForm } from './ui/share.js';
 import { t, setLanguage, getLanguage, formatNumber, formatPercent2, onLanguageChange } from './i18n/i18n.js';
 import { isSupportedLanguage, resolveLanguage } from './i18n/languages.js';
-import { openStore, TAB_ID, StaleWriterError } from './storage/store.js';
+import { openStore, GUEST_RUN_SLOT, TAB_ID, StaleWriterError } from './storage/store.js';
 import { normalizeExtras, readDirector, applyBadgeClaim, applyCameoClaim } from './storage/presentation-extras.js';
 import { MemoryStore } from './storage/memory-store.js';
 import { createMixer } from './audio/mixer.js';
@@ -107,6 +108,9 @@ export class App {
       this.store = new MemoryStore();
       this.notices.push('notice.storageUnavailable');
     }
+    this.legacyRunStore = this.store;
+    this.guestRunStore = !this.store.memory
+      ? await openStore({runSlot:GUEST_RUN_SLOT}).catch(() => null) : null;
     let savedLang = null;
     try {
       savedLang = await this.store.get('lang');
@@ -231,13 +235,14 @@ export class App {
     this.savedRun = null;
     this.foreignRun = null;
     if (this.homeContinue?.isConnected) this.homeContinue.hidden = true;
+    const checkedStore=this.store;
     let run;
     try {
-      run = await this.store.loadRun();
+      run = await checkedStore.loadRun();
     } catch {
       return;
     }
-    if (!run || run.status !== 'active') return;
+    if (this.store!==checkedStore || !run || run.status !== 'active') return;
     const r = GameSession.fromSnapshot(run.snapshot);
     if (r.error === 'unknown_rules_version' || r.error === 'unknown_format') {
       // 別の版で保存したプレイ：消さずに残し、保存した版の資源で続けられるよう案内する（切り戻し・更新の両方向）
@@ -245,7 +250,7 @@ export class App {
       return;
     }
     if (r.error) {
-      await this.store.quarantineRun(r.error, run.playId).catch(() => {});
+      await checkedStore.quarantineRun(r.error, run.playId).catch(() => {});
       this.notices.push('notice.savedRunBroken');
       return;
     }
@@ -346,8 +351,18 @@ export class App {
     if (!el.classList.contains('game')) this.setMenuMusic('menu');
   }
 
+  async refreshGuestContinue(button) {
+    let run=null;
+    try { run=await this.guestRunStore?.loadRun(); } catch {}
+    if (button.isConnected) {
+      this.guestActive = run?.status==='active' && run.guestStartOwner==='batch';
+      button.hidden = !this.guestActive;
+    }
+  }
+
   showHome() {
     this.session = null;
+    if (this.legacyRunStore) this.store=this.legacyRunStore;
     releaseResultCardResources(this.lastResult);
     releaseResultEvidence(this.lastResult); // 結果を離れる：解析を止めて、表示専用の入力を手放す
     this.disposeStage();
@@ -368,6 +383,12 @@ export class App {
     const continueBtn = button('home.continue', () => this.resumeSaved(), { testid: 'home-continue' });
     continueBtn.hidden = !this.savedRun;
     this.homeContinue = continueBtn;
+    // Keep distinct continuation routes. Do not settle either just because the
+    // cached version started a second, independently owned normal run.
+    const guestContinue=button('home.continue', () => this.resumeGuestSaved(), {testid:'home-continue-guest'});
+    guestContinue.append(' · V2');
+    guestContinue.hidden=true;
+    this.guestActive = undefined; // Do not auto-reload while the other slot is unverified.
     const practiceBtn = button('home.practice', () => this.showPracticeMenu(), { testid: 'home-practice' });
     const pendingBadge = h('span', { class: 'badge', hidden: true });
     const recordsBtn = button(showOnline ? 'home.records' : 'records.localTitle', () => this.showRecords(), { testid: 'home-records' });
@@ -402,7 +423,7 @@ export class App {
           type: 'button', class: 'btn btn-time-attack', 'data-testid': 'home-time-attack',
           onclick: () => startTimeAttack(this, field.value),
         }, [h('span', {}, t('ta.home')), h('small', {}, t('ta.homeNote'))]) : null,
-        continueBtn,
+        continueBtn, guestContinue,
         h('div', { class: 'home-grid' }, [
           practiceBtn,
           rankingLink('home-ranking'),
@@ -415,8 +436,10 @@ export class App {
       this.runtime.isVerification ? this.verificationMenu() : null,
     ]);
     this.mount(el, () => this.showHome());
+    void this.checkSavedRun();
+    void this.refreshGuestContinue(guestContinue);
     this.stopReleaseCheck = watchPublicRelease(this.runtime, () =>
-      !this.store.memory && !this.session && !this.savedRun && !this.foreignRun && !this.startAttempt
+      !this.store.memory && !this.session && !this.savedRun && !this.foreignRun && this.guestActive===false && !this.startAttempt
       && !this.nameWrite && !this.taController && !this.taPreparation && document.activeElement !== field.input && !this.layer.hasChildNodes());
     this.mountShowcase(homeArt);
     if (!showOnline) return;
@@ -826,7 +849,12 @@ export class App {
     };
     const launch = createLaunch({ ...meta, playId: ranked ? playId : null, secret });
     const session = new GameSession(meta);
+    const captureGuest = Boolean(this.guestRunStore?.capturePlayableGuest && !name && !startRecord && !attempt.record &&
+      guestStartPlan(launch,'chameleol', BATCH_GUEST_ENABLED && this.api.configured && !this.runtime.isVerification));
+    if (this.legacyRunStore) this.store = captureGuest ? this.guestRunStore : this.legacyRunStore;
     let generation = 0, playing, resolveStorage;
+    const capturePlayable = captureGuest ? at =>
+      this.store.capturePlayableGuest(TAB_ID, generation, playId, launchId, at) : null;
     const storageReady = new Promise(resolve => { resolveStorage = resolve; });
     // The store owns the run slot. Admit the actual screen in the same turn as
     // its writes, after checking competing runs, before another tab can flush.
@@ -841,17 +869,23 @@ export class App {
       this.memoryOnly = true;
       this.takenOver = false;
       this.saveWarned = false;
-      playing = this.showGame(session, { fresh: true, storageReady });
+      playing = this.showGame(session, { fresh: true, storageReady, capturePlayable });
       return true;
     };
     for (let saveAttempt = 0; saveAttempt < 2; saveAttempt += 1) {
       try {
-        generation = await this.store.beginRun(TAB_ID, session.snapshot(), launch, enter);
+        generation = await this.store.beginRun(TAB_ID, session.snapshot(), launch, enter, {captureGuest});
         break;
       } catch (err) {
         if (err?.code !== 'active_run_exists') break;
         // 受付待ちなどで別のタブが先に始めた。予約は保ち、本人が選ぶまで前のプレイを終えない。
         const abandon = () => { if (startRecord) abandonStart(this.api, this.store, startRecord).catch(() => {}); };
+        if (captureGuest) {
+          this.finishStartAttempt(attempt,'cancelled');
+          this.showHome();
+          resolveStorage();
+          return;
+        }
         await this.checkSavedRun();
         if (!await this.chooseSavedRun(attempt)) { abandon(); return; }
         attempt.state = 'starting';
@@ -866,6 +900,14 @@ export class App {
       }
     }
     if (!playing && !this.isStartCurrent(attempt)) return;
+    if (!generation && captureGuest) {
+      // Proposed guest route cannot leak into old persistent or volatile senders.
+      this.finishStartAttempt(attempt,'failed');
+      this.notices.push('notice.storageUnavailable');
+      this.showHome();
+      resolveStorage();
+      return;
+    }
     if (!generation) {
       // The fallback write can wait too. Keep the home controls available
       // until it admits this run, using the same boundary as beginRun.
@@ -888,8 +930,24 @@ export class App {
     this.finishStartAttempt(attempt, 'started');
   }
 
+  async resumeGuestSaved() {
+    if (this.startAttempt || !this.guestRunStore) return;
+    const attempt=this.createStartAttempt();
+    let run;
+    try { run=await this.guestRunStore.loadRun(); } catch {}
+    if (!this.isStartCurrent(attempt)) return;
+    if (run?.status!=='active' || run.guestStartOwner!=='batch') {
+      this.finishStartAttempt(attempt,'failed');
+      this.showHome();
+      return;
+    }
+    this.store=this.guestRunStore;
+    return this.restoreRun(run.playId,attempt).catch(() => this.failStartAttempt(attempt));
+  }
+
   resumeSaved(playId = this.savedRun?.playId) {
     if (this.startAttempt) return this.startAttempt.completion;
+    if (this.legacyRunStore) this.store=this.legacyRunStore;
     if (playId == null) return;
     const attempt = this.createStartAttempt();
     this.restoreRun(playId, attempt).catch(() => this.failStartAttempt(attempt));
@@ -931,7 +989,22 @@ export class App {
     const secret = await this.secretForSession(r.session);
     if (!this.isStartCurrent(attempt)) return;
     if (secret) this.playSecrets.set(r.session, secret);
-    await this.showGame(r.session, { fresh: false });
+    let capturePlayable = null;
+    if (claimed.guestStartOwner === 'batch') {
+      const launchId=r.session.meta.launchId;
+      let plan;
+      try { plan=await this.store.get(guestKey(launchId)); } catch {}
+      if (!this.isStartCurrent(attempt)) return;
+      if (!plan || plan.owner!=='batch' || (plan.state!=='planned' && plan.state!=='pending')) {
+        this.finishStartAttempt(attempt,'failed');
+        this.notices.push('notice.storageUnavailable');
+        this.showHome();
+        return;
+      }
+      if (plan.state==='planned') capturePlayable=at=>this.store.capturePlayableGuest(
+        TAB_ID,claimed.generation,r.session.meta.playId,launchId,at);
+    }
+    await this.showGame(r.session, { fresh: false, capturePlayable });
     this.finishStartAttempt(attempt, 'started');
   }
 
@@ -1010,7 +1083,7 @@ export class App {
     return progress;
   }
 
-  async showGame(session, { fresh, storageReady }) {
+  async showGame(session, { fresh, storageReady, capturePlayable }) {
     this.verificationPreviewScope=null;
     this.session = session;
     releaseResultCardResources(this.lastResult);
@@ -1105,6 +1178,7 @@ export class App {
     scope.own(()=>{cueCandidates=[];pendingBonus=null;});
     const guideHost = h('div', {class:'guidance-host'});
     el.querySelector('.stage-wrap').append(guideHost);
+    let guestCapture = null, guestCommitted = !capturePlayable;
     const renderGuide = () => {
       if (!current() || !guidance || !ready) return;
       const v=guidance.view();
@@ -1115,7 +1189,19 @@ export class App {
       presentationHud.setGuideActive(Boolean(v.step));
       controls.setLocked(!v.brightnessUnlocked);
       if (v.stationary) controls.setValues(v.color);
-      controls.setEnabled(canOperate && (session.running || v.stationary));
+      // A stationary tutorial draft is not a competition start.
+      controls.setEnabled(canOperate && (v.stationary || (session.running && guestCommitted)));
+      if (capturePlayable && !guestCapture && canOperate && session.running && !v.stationary) {
+        const at = Date.now();
+        guestCapture = capturePlayable(at).then(() => {
+          guestCommitted = true;
+          renderGuide();
+        }, () => {
+          if (!current()) return;
+          this.notices.push('notice.storageUnavailable');
+          this.showHome();
+        });
+      }
       const showBrightnessGuide = canOperate && session.running && !session.ended && !v.step
         && v.brightnessUnlocked && v.building >= 23 && v.building <= 30;
       controls.setBrightnessGuide(showBrightnessGuide ? v.target.v : null);

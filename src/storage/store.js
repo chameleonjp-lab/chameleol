@@ -1,3 +1,4 @@
+import {guestKey, guestStartPlan, playableGuest} from './guest-start-route.js';
 import { mergePresentationStats } from '../presentation/stats.js';
 import { GUIDE_PROGRESS_KEY, normalizeGuideProgress, mergeGuideProgress, claimGroup, updateGroup } from '../guidance/progress.js';
 import { EXTRAS_KEY, normalizeExtras, readDirector, applyBadgeClaim, applyCameoClaim } from './presentation-extras.js';
@@ -14,6 +15,7 @@ export const DB_NAME = 'kamereoru';
 export const DB_VERSION = 1;
 const STORES = ['kv', 'runs', 'outbox', 'records', 'launches', 'starts', 'localResults', 'practice', 'quarantine', 'cache'];
 export const RUN_SLOT = 'main';
+export const GUEST_RUN_SLOT = 'guest-batch-v2';
 
 export class StaleWriterError extends Error {
   constructor(message = 'stale_writer') {
@@ -53,7 +55,8 @@ export function randomSecret() {
   return btoa(s).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 }
 
-export async function openStore({ indexedDB = globalThis.indexedDB, name = DB_NAME, failWrites = null } = {}) {
+export async function openStore({ indexedDB = globalThis.indexedDB, name = DB_NAME, failWrites = null, runSlot = RUN_SLOT } = {}) {
+  if (runSlot!==RUN_SLOT && runSlot!==GUEST_RUN_SLOT) throw new TypeError('unknown run route');
   if (!indexedDB) throw new Error('indexeddb_unavailable');
   const open = indexedDB.open(name, DB_VERSION);
   open.onupgradeneeded = () => {
@@ -71,12 +74,13 @@ export async function openStore({ indexedDB = globalThis.indexedDB, name = DB_NA
     }
   };
   const db = await req(open);
-  return new Store(db, { failWrites });
+  return new Store(db, { failWrites, runSlot });
 }
 
 export class Store {
-  constructor(db, { failWrites = null } = {}) {
+  constructor(db, { failWrites = null, runSlot = RUN_SLOT } = {}) {
     this.db = db;
+    this.runSlot = runSlot;
     // 試験用：書込失敗を起こす関数（(storeNames) => Error | null）
     this.failWrites = failWrites;
   }
@@ -85,8 +89,8 @@ export class Store {
     this.db.close();
   }
 
-  tx(names, mode = 'readonly') {
-    const tx = this.db.transaction(names, mode);
+  tx(names, mode = 'readonly', options) {
+    const tx = this.db.transaction(names, mode, options);
     if (mode === 'readwrite' && this.failWrites) {
       const err = this.failWrites(names);
       if (err) {
@@ -165,22 +169,42 @@ export class Store {
   // ---- 本編の欄 ----
   async loadRun() {
     const tx = this.tx(['runs']);
-    return (await req(tx.objectStore('runs').get(RUN_SLOT))) ?? null;
+    return (await req(tx.objectStore('runs').get(this.runSlot))) ?? null;
   }
 
   /**
    * 新しいプレイを始める。進行中の欄があれば拒否する（先に endRun / settleRun で保全する）。
    * 戻り値：このタブの世代。
    */
-  async beginRun(tabId, snapshot, launch = null, enter = () => true) {
-    const tx = this.tx(launch ? ['runs', 'launches'] : ['runs'], 'readwrite');
+  async beginRun(tabId, snapshot, launch = null, enter = () => true, {captureGuest = false} = {}) {
+    const plan = guestStartPlan(launch, 'chameleol', captureGuest);
+    if ((captureGuest && !plan) || Boolean(plan) !== (this.runSlot===GUEST_RUN_SLOT)) {
+      throw new TypeError('invalid guest start plan or run route');
+    }
+    const tx = this.tx(plan ? ['runs','launches','kv'] : launch ? ['runs', 'launches'] : ['runs'],
+      'readwrite', plan ? {durability:'strict'} : undefined);
+    if (plan && tx.durability !== 'strict') {
+      tx.abort();
+      throw new Error('strict guest start persistence unavailable');
+    }
     const runs = tx.objectStore('runs');
     let generation = 0;
-    const current = await req(runs.get(RUN_SLOT));
+    const current = await req(runs.get(this.runSlot));
     if (current && current.status === 'active') {
       tx.abort();
       await done(tx).catch(() => {});
       throw Object.assign(new Error('active_run_exists'), { code: 'active_run_exists' });
+    }
+    if (plan && (await req(runs.get(RUN_SLOT)))?.status === 'active') {
+      tx.abort();
+      await done(tx).catch(() => {});
+      throw Object.assign(new Error('active_run_exists'), {code:'active_run_exists'});
+    }
+    if (plan && ((await req(tx.objectStore('launches').get(plan.launchId))) ||
+        (await req(tx.objectStore('kv').get(guestKey(plan.launchId)))))) {
+      tx.abort();
+      await done(tx).catch(() => {});
+      throw new Error('existing launch owner may not transfer');
     }
     if (!enter()) {
       tx.abort();
@@ -188,17 +212,46 @@ export class Store {
       return null;
     }
     generation = (current?.generation ?? 0) + 1;
-    if (launch) tx.objectStore('launches').add(launch);
-    runs.put({ slot: RUN_SLOT, status: 'active', playId: snapshot.meta.playId, owner: tabId, generation, snapshot, updatedAt: Date.now() });
+    if (plan) tx.objectStore('kv').add(plan, guestKey(plan.launchId));
+    else if (launch) tx.objectStore('launches').add(launch);
+    runs.put({ slot: this.runSlot, status: 'active', playId: snapshot.meta.playId, owner: tabId,
+      generation, snapshot, updatedAt: Date.now(), ...(plan ? {guestStartOwner:'batch'} : {}) });
     await done(tx);
     return generation;
+  }
+
+  async capturePlayableGuest(tabId, generation, playId, launchId, at) {
+    const tx = this.tx(['runs','launches','kv'], 'readwrite', {durability:'strict'});
+    if (tx.durability !== 'strict') {
+      tx.abort();
+      throw new Error('strict guest start persistence unavailable');
+    }
+    const finished = done(tx);
+    finished.catch(() => {});
+    try {
+      const kv=tx.objectStore('kv');
+      const [run, legacy, plan] = await Promise.all([
+        req(tx.objectStore('runs').get(this.runSlot)),
+        req(tx.objectStore('launches').get(launchId)),
+        req(kv.get(guestKey(launchId))),
+      ]);
+      if (legacy || !plan || run?.status !== 'active' || run.guestStartOwner !== 'batch' || run.generation !== generation ||
+          run.playId !== playId || run.owner !== tabId || run.snapshot.meta.launchId !== launchId ||
+          run.snapshot.meta.ranked !== false) throw new StaleWriterError();
+      if (plan.state === 'planned') await req(kv.put(playableGuest(plan,at),guestKey(launchId)));
+      await finished;
+    } catch (error) {
+      try { tx.abort(); } catch {}
+      await finished.catch(() => {});
+      throw error;
+    }
   }
 
   /** 別のタブ（または再読込後のこのタブ）が進行中のプレイを引き継ぐ。世代を進め、古い担当の書込を止める。 */
   async claimRun(tabId, expectedPlayId) {
     const tx = this.tx(['runs'], 'readwrite');
     const runs = tx.objectStore('runs');
-    const current = await req(runs.get(RUN_SLOT));
+    const current = await req(runs.get(this.runSlot));
     if (!current || current.status !== 'active' || (expectedPlayId !== undefined && current.playId !== expectedPlayId)) {
       tx.abort();
       await done(tx).catch(() => {});
@@ -207,14 +260,15 @@ export class Store {
     const generation = current.generation + 1;
     runs.put({ ...current, owner: tabId, generation, updatedAt: Date.now() });
     await done(tx);
-    return { generation, snapshot: current.snapshot, playId: current.playId };
+    return { generation, snapshot: current.snapshot, playId: current.playId,
+      ...(current.guestStartOwner === 'batch' ? {guestStartOwner:'batch'} : {}) };
   }
 
   /** 途中保存。担当タブ・世代・状態・プレイ番号が一致する時だけ書く。 */
   async saveRun(tabId, generation, snapshot) {
     const tx = this.tx(['runs'], 'readwrite');
     const runs = tx.objectStore('runs');
-    const current = await req(runs.get(RUN_SLOT));
+    const current = await req(runs.get(this.runSlot));
     if (
       !current ||
       current.status !== 'active' ||
@@ -234,7 +288,7 @@ export class Store {
     const tx = this.tx(['runs', 'kv'], 'readwrite');
     const completion = done(tx);
     completion.catch(() => {});
-    const current = await req(tx.objectStore('runs').get(RUN_SLOT));
+    const current = await req(tx.objectStore('runs').get(this.runSlot));
     if (!current || current.status !== 'active' || current.owner !== tabId || current.generation !== generation || current.playId !== options.playId) {
       tx.abort(); await completion.catch(() => {}); throw new StaleWriterError();
     }
@@ -257,7 +311,7 @@ export class Store {
       tx = this.tx(['runs', 'kv'], 'readwrite');
       const completion = done(tx);
       completion.catch(() => {});
-      const current = await req(tx.objectStore('runs').get(RUN_SLOT));
+      const current = await req(tx.objectStore('runs').get(this.runSlot));
       if (!current || current.status !== 'active' || current.owner !== tabId || current.generation !== generation || current.playId !== playId) {
         tx.abort();
         await completion.catch(() => {});
@@ -317,7 +371,7 @@ export class Store {
     const names = ['runs', 'outbox', 'localResults', 'kv', 'launches'];
     const tx = this.tx(names, 'readwrite');
     const runs = tx.objectStore('runs');
-    const current = await req(runs.get(RUN_SLOT));
+    const current = await req(runs.get(this.runSlot));
     if (
       !current ||
       current.status !== 'active' ||
@@ -334,7 +388,7 @@ export class Store {
     if (result.ranked) tx.objectStore('outbox').put({ ...result, state: 'pending', attempts: 0, createdAt: Date.now() });
     else tx.objectStore('localResults').put({ ...result, createdAt: Date.now() });
     if (localBest) tx.objectStore('kv').put(localBest, 'localBest');
-    runs.put({ slot: RUN_SLOT, status: 'ended', playId: current.playId, owner: tabId, generation: generation + 1, endedAt: Date.now() });
+    runs.put({ slot: this.runSlot, status: 'ended', playId: current.playId, owner: tabId, generation: generation + 1, endedAt: Date.now() });
     await done(tx);
     return stats ? { previous: stats.previous, firstClearNow: stats.firstClearNow } : undefined;
   }
@@ -343,14 +397,14 @@ export class Store {
   async quarantineRun(reason, expectedPlayId) {
     const tx = this.tx(['runs', 'quarantine'], 'readwrite');
     const runs = tx.objectStore('runs');
-    const current = await req(runs.get(RUN_SLOT));
+    const current = await req(runs.get(this.runSlot));
     if (!current || current.status !== 'active' || (expectedPlayId !== undefined && current.playId !== expectedPlayId)) {
       tx.abort();
       await done(tx).catch(() => {});
       return false;
     }
     tx.objectStore('quarantine').put({ kind: 'run', reason, record: current, at: Date.now() });
-    runs.put({ slot: RUN_SLOT, status: 'quarantined', playId: current.playId, generation: (current.generation ?? 0) + 1, at: Date.now() });
+    runs.put({ slot: this.runSlot, status: 'quarantined', playId: current.playId, generation: (current.generation ?? 0) + 1, at: Date.now() });
     await done(tx);
     return true;
   }

@@ -1,3 +1,4 @@
+import {BATCH_GUEST_ENABLED, guestStartPlan} from '../storage/guest-start-route.js';
 import { h } from './dom.js';
 import { backButton, button, toast } from './screens.js';
 import { createControls } from './controls.js';
@@ -190,10 +191,12 @@ export function startTimeAttack(app, rawName) {
       // Mount under an opaque cover so the canvas can size itself before the
       // launch transaction. The preparation flow still owns cancellation.
       app.taPreparation = null;
+      const captureGuest=Boolean(store.supportsGuestCapture &&
+        guestStartPlan(launch,MODE_ID,BATCH_GUEST_ENABLED && app.api.configured && !audienceOnly && !app.runtime.isVerification));
       async function onVisibleEntry() {
         if (app.taPreparation === flow) app.taPreparation = null;
         try {
-          await store.activate(launch, attempt);
+          await store.activate(launch, attempt, undefined, {captureGuest, playableAt:captureGuest ? Date.now() : undefined});
           reservationAttempt = null;
           reservedStore = null;
           void context.network.flush(true);
@@ -204,7 +207,7 @@ export function startTimeAttack(app, rawName) {
           return false;
         }
       }
-      stageController = prepareGame(app, store, attempt, launch, course, flow.cancel, onVisibleEntry);
+      stageController = prepareGame(app, store, attempt, launch, course, flow.cancel, onVisibleEntry, {captureGuest});
       app.taPreparation = flow;
       await stageController.ready;
       if (document.hidden) attemptAbort.abort();
@@ -237,7 +240,7 @@ export function startTimeAttack(app, rawName) {
   intro();
 }
 
-function prepareGame(app, store, attempt, launch, course, onCancel, onVisibleEntry) {
+function prepareGame(app, store, attempt, launch, course, onCancel, onVisibleEntry, {captureGuest = false} = {}) {
   const context = app.timeAttack;
   const session = new TimeAttackSession(course);
   const total = course.targets.length;
@@ -275,7 +278,7 @@ function prepareGame(app, store, attempt, launch, course, onCancel, onVisibleEnt
   app.mount(screen);
   let stage, shownBuilding = null, phase, controlBuilding, raf = 0, disposed = false, finishing = false;
   let started = false, release = null, memoryOnly = false, announcedClears = 0;
-  let entry = null;
+  let entry = null, guestCommitted = !captureGuest;
   const reduceMotion = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)');
   const controller = {
     dispose() {
@@ -351,7 +354,7 @@ function prepareGame(app, store, attempt, launch, course, onCancel, onVisibleEnt
         controls.el.classList.toggle('ta-palette-only', !view.brightnessEnabled);
         controls.layout();
       }
-      controls.setEnabled(playable);
+      controls.setEnabled(playable && guestCommitted);
       phase = view.phase;
       controlBuilding = view.building;
     } else if (!playable) {
@@ -385,7 +388,15 @@ function prepareGame(app, store, attempt, launch, course, onCancel, onVisibleEnt
     stage.update({ t: (position + 0.5) * STAGE_BUILDING_MS, color: view.currentColor, policeStage: 0,
       walking: !reduceMotion?.matches && view.phase === 'travel', running: !paused,
       presentation: { t: session.state.t, building: view.building, running: !paused } });
-    if (playable && !entry) entry = onVisibleEntry();
+    if (playable && !entry) {
+      entry = onVisibleEntry();
+      if (captureGuest) entry.then(ok => {
+        if (!ok || disposed || finishing) return;
+        guestCommitted=true;
+        phase=null;
+        draw();
+      });
+    }
   }
 
   function playSuccess() {
