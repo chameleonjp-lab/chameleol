@@ -263,7 +263,8 @@ test('time attack plays 20 centered walls with immediate transitions, brightness
     assert.equal((await download).suggestedFilename(), native.name);
     const share = await openXShare(page, 'ta-share-intent');
     assert.equal(share.searchParams.get('url'), native.url);
-    assert.equal(share.searchParams.get('text'), native.text);
+    // The browser normalizes textarea/form line breaks to CRLF in the GET query.
+    assert.deepEqual(share.searchParams.get('text').split(/\r?\n/), native.text.split(/\r?\n/));
     assert.equal(await page.evaluate(() => globalThis.__taShare.length), 1);
     const { events, end } = mock.submitted();
     assert.deepEqual(events[0], { seq: 0, t: 0, kind: 'ready', building: 1 });
