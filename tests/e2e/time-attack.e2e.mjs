@@ -393,3 +393,49 @@ test('the three-dimensional stage fits a landscape mobile viewport and can pause
     await env.close();
   }
 });
+
+test('slow result portrait leaves a text-only X composer available while PNG preparation continues', { timeout: 30_000 }, async () => {
+  const env = await launch({ width: 402, height: 700 });
+  const { page } = env;
+  try {
+    await env.context.route('**/time-attack-share-fixture.html', route =>
+      route.fulfill({ contentType: 'text/html', body: '<main id="fixture"></main>' }));
+    await page.goto(new URL('time-attack-share-fixture.html', env.url).href);
+    await page.evaluate(async () => {
+      const { createTimeAttackShare } = await import('/src/ui/time-attack-share.js');
+      const decode = HTMLImageElement.prototype.decode;
+      const portraits = new Promise(resolve => { globalThis.releasePortraits = resolve; });
+      globalThis.waitingPortraits = 0;
+      HTMLImageElement.prototype.decode = async function () {
+        if (this.src.includes('/assets/portraits/')) {
+          globalThis.waitingPortraits++;
+          await portraits;
+        }
+        return decode.call(this);
+      };
+      document.getElementById('fixture').append(createTimeAttackShare({}, 'ja', {
+        mode: 'タイムアタックモード', label: '今回の20棟クリアタイム', title: 'テスト称号',
+        time: '00:15.12', trickyHeading: '苦手な色',
+        tricky: [{ hsv: { h: 120, s: 7000, v: 8000 }, building: 1, color: '#428a29', time: '00:01.20' }],
+      }));
+    });
+    await page.waitForFunction(() => globalThis.waitingPortraits === 1);
+    const primary = page.getByTestId('ta-share');
+    const save = page.getByTestId('ta-share-save');
+    const composer = page.getByTestId('ta-share-intent');
+    await composer.waitFor({ state: 'visible', timeout: 4000 });
+    assert.equal(await composer.textContent(), '画像なしでXに投稿');
+    assert.equal(await primary.isEnabled(), false);
+    assert.equal(await save.isVisible(), false);
+    const intent = await openXShare(page, 'ta-share-intent');
+    assert.equal(intent.searchParams.get('url'), 'https://chameleonjp-lab.github.io/chameleol/');
+    assert.match(intent.searchParams.get('text'), /00:15\.12/);
+    await page.evaluate(() => globalThis.releasePortraits());
+    await save.waitFor({ state: 'visible' });
+    assert.equal(await primary.isEnabled(), true);
+    assert.equal(await save.isEnabled(), true);
+    assert.deepEqual(env.errors, []);
+  } finally {
+    await env.close();
+  }
+});

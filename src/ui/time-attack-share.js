@@ -47,6 +47,17 @@ export function createTimeAttackShare(result, lang = getLanguage(), model = null
 const W = 1200;
 const H = 630;
 const FONT = 'system-ui, sans-serif';
+const TEXT_FALLBACK_MS = 1200;
+const TEXT_SHARE_LABELS = {
+  ja: '画像なしでXに投稿', en: 'Post to X without the image',
+  es: 'Publicar en X sin imagen', 'pt-BR': 'Publicar no X sem imagem',
+  'zh-Hans': '在 X 上发布，不附图片', 'zh-Hant': '在 X 上發佈，不附圖片',
+  fr: 'Publier sur X sans image', de: 'Ohne Bild auf X posten',
+  ko: '이미지 없이 X에 게시', ru: 'Опубликовать в X без изображения',
+  it: 'Pubblica su X senza immagine', id: 'Posting ke X tanpa gambar',
+  tr: 'X’te görselsiz paylaş', vi: 'Đăng lên X không kèm ảnh',
+  th: 'โพสต์บน X โดยไม่แนบภาพ',
+};
 
 export async function drawTimeAttackShare(canvas, model, lang, portraitFactory = createFallbackPortrait) {
   canvas.width = W;
@@ -112,13 +123,18 @@ function createTimeAttackImageShare(model, lang) {
   const announce = h('p', {class: 'note', role: 'status'});
   const save = h('button', {type:'button', class:'btn', 'data-testid':'ta-share-save', disabled:true}, tx('card.save'));
   const primary = h('button', {type:'button', class:'btn btn-x', 'data-testid':'ta-share', disabled:true}, t('share.button', null, lang));
+  const textButton = fallback.querySelector('button');
   const alternatives = h('div', {}, [save, fallback]);
   alternatives.hidden = true;
   wrapper.append(primary, announce, alternatives);
   const revision = 1; // This element represents a single result+locale; app repaint replaces it.
   let prepared, busy = false;
-  function showAlternatives(key) {
+  function showTextComposer() {
+    textButton.textContent = TEXT_SHARE_LABELS[lang] ?? TEXT_SHARE_LABELS.en;
     alternatives.hidden = false;
+  }
+  function showAlternatives(key) {
+    showTextComposer();
     announce.textContent = tx(key);
   }
   primary.addEventListener('click', async () => {
@@ -145,6 +161,11 @@ function createTimeAttackImageShare(model, lang) {
   });
   const canvas = document.createElement('canvas');
   announce.textContent = tx('card.preparing');
+  save.hidden = true;
+  // Keep text sharing available if a font or portrait stalls, without cancelling the PNG.
+  const textFallbackTimer = setTimeout(() => {
+    if (wrapper.isConnected && !prepared) showTextComposer();
+  }, TEXT_FALLBACK_MS);
   Promise.resolve(document.fonts?.ready).then(() => drawTimeAttackShare(canvas, model, lang))
     .then(() => new Promise(resolve => canvas.toBlob(resolve, 'image/png')))
     .then(blob => {
@@ -153,9 +174,13 @@ function createTimeAttackImageShare(model, lang) {
       prepared = {file:new File([blob], 'chameleol-time-attack.png', {type:'image/png'}), revision};
       primary.disabled = false;
       save.disabled = false;
+      save.hidden = false;
       announce.textContent = '';
     }).catch(() => {
       if (wrapper.isConnected) showAlternatives('card.failed');
-    }).finally(() => { canvas.width = canvas.height = 0; });
+    }).finally(() => {
+      clearTimeout(textFallbackTimer);
+      canvas.width = canvas.height = 0;
+    });
   return wrapper;
 }
