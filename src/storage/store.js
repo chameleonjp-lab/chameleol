@@ -1,3 +1,4 @@
+import {addReadyIndex} from './guest-ready-index.mjs';
 import {guestKey, guestStartPlan, playableGuest} from './guest-start-route.js';
 import { mergePresentationStats } from '../presentation/stats.js';
 import { GUIDE_PROGRESS_KEY, normalizeGuideProgress, mergeGuideProgress, claimGroup, updateGroup } from '../guidance/progress.js';
@@ -238,7 +239,11 @@ export class Store {
       if (legacy || !plan || run?.status !== 'active' || run.guestStartOwner !== 'batch' || run.generation !== generation ||
           run.playId !== playId || run.owner !== tabId || run.snapshot.meta.launchId !== launchId ||
           run.snapshot.meta.ranked !== false) throw new StaleWriterError();
-      if (plan.state === 'planned') await req(kv.put(playableGuest(plan,at),guestKey(launchId)));
+      if (plan.state === 'planned') {
+        const receipt=playableGuest(plan,at);
+        await req(kv.put(receipt,guestKey(launchId)));
+        await req(addReadyIndex(kv,receipt));
+      }
       await finished;
     } catch (error) {
       try { tx.abort(); } catch {}

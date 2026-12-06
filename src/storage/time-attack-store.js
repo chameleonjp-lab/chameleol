@@ -1,3 +1,4 @@
+import {addReadyIndex} from './guest-ready-index.mjs';
 import {guestKey, guestStartPlan, playableGuest} from './guest-start-route.js';
 import { StaleTimeAttackWriter, timeAttackBestKey } from './time-attack-memory-store.js';
 
@@ -105,7 +106,10 @@ export async function openTimeAttackStore(indexedDB = globalThis.indexedDB) {
             const existing=stores.kv.get(key);
             existing.onsuccess=()=>{
               if (existing.result) return fail(new Error('existing guest launch may not transfer'));
-              stores.kv.add({id:key,...receipt});
+              try {
+                stores.kv.add({id:key,...receipt});
+                addReadyIndex(stores.kv,receipt);
+              } catch (error) { return fail(error); }
               stores.runs.put({...run,guestStartOwner:'batch'});
               stores.starts.delete(attempt.attemptId);
             };

@@ -6,6 +6,7 @@ import { normalizeName } from './shared/name.js';
 import { RULES_V1 } from './rules/v1/index.js';
 import { SUPPORTED_RULES, verifyResult } from './replay.ts';
 import { createTimeAttackHandler } from './time-attack-handlers.ts';
+import { createAnonymousLaunchBridge } from './anonymous-launch-bridge.mjs';
 
 export interface Db {
   query(text: string, params?: unknown[]): Promise<any[]>;
@@ -21,6 +22,8 @@ export interface HandlerOptions {
   limits?: Partial<typeof DEFAULT_LIMITS>;
   log?: (entry: Record<string, unknown>) => void;
   processAfterComplete?: boolean;
+  // Intentionally not supplied by the current Deno entry point.
+  anonymousBatchIngress?: (req: Request, scope: string) => string | null | Promise<string | null>;
 }
 
 export const DEFAULT_LIMITS = {
@@ -80,6 +83,9 @@ export function createHandler(options: HandlerOptions) {
     ipSalt:options.ipSalt ?? '',log: options.log,waitUntil:options.waitUntil});
   const limits = { ...DEFAULT_LIMITS, ...(options.limits ?? {}) };
   const leaseSeconds = options.leaseSeconds ?? 60;
+  const anonymousBatch = createAnonymousLaunchBridge({ db, allowedOrigin:options.allowedOrigin,
+    ipSalt:options.ipSalt, serverIngress:options.anonymousBatchIngress,
+    normalLaunchPer10m:limits.launchPer10m });
   const log = options.log ?? (() => {});
   const cors = {
     'access-control-allow-origin': options.allowedOrigin ?? '*',
@@ -351,9 +357,14 @@ export function createHandler(options: HandlerOptions) {
   };
 
   const handle = async (req: Request): Promise<Response> => {
-    if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
     const url = new URL(req.url);
     const route = url.pathname.split('/').filter(Boolean).pop() ?? '';
+    // Exact staged paths precede the generic TA branch without touching old handlers.
+    if (options.anonymousBatchIngress && (route === 'launch-batch' || route === 'time-attack-launch-batch')) {
+      const preparedBatch = await anonymousBatch(req);
+      if (preparedBatch) return preparedBatch;
+    }
+    if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
     if (route.startsWith('time-attack-')) {
       const response = await timeAttack.handle(req,url);
       const headers = new Headers(response.headers);
