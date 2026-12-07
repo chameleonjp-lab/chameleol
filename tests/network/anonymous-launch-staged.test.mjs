@@ -1,3 +1,4 @@
+import {buildGuestDrainLifecycle, INSTALL_GUEST_DRAIN} from '../../src/storage/guest-start-bootstrap.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createAnonymousLaunchBridge, ANONYMOUS_BRIDGE_ENABLED} from '../../supabase/functions/_shared/kamereoru/anonymous-launch-bridge.mjs';
@@ -18,4 +19,23 @@ test('the staged anonymous bridge is isolated from legacy routes and cannot call
  }
  assert.equal(calls,0);
  assert.equal(ingress,0);
+});
+
+test('an unusable binding does not block the other guest mode', async () => {
+ let storageChecks=0, sends=0;
+ const bindings={
+   chameleol:{db:{transaction(){throw Error('must not open invalid binding');}},destination:''},
+   chameleol_time_attack:{db:{transaction(){storageChecks++;throw Error('fixture storage unavailable');}},destination:'fixture-ta'},
+ };
+ const send=async()=>{sends++;throw Error('fixture never sends');};
+ assert.equal(INSTALL_GUEST_DRAIN,false);
+ assert.deepEqual(await buildGuestDrainLifecycle({bindings,send})('boot'),{status:'disabled'});
+ assert.equal(storageChecks,0);
+ const pump=buildGuestDrainLifecycle({bindings,send,enable:true,reviewedIndexedOnly:true});
+ assert.deepEqual(await pump('online'),{status:'checked',results:[
+   {mode:'chameleol',status:'binding-unavailable'},
+   {mode:'chameleol_time_attack',status:'retry-later'},
+ ]});
+ assert.equal(storageChecks,1);
+ assert.equal(sends,0);
 });

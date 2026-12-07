@@ -14,6 +14,12 @@ export function buildGuestDrainLifecycle({bindings,send,enable=INSTALL_GUEST_DRA
   for(const mode of modes){
     const b=bindings?.[mode];
     if(!b)continue; // unavailable store must not block the other mode
+    if (typeof b.db?.transaction !== "function" || typeof b.destination !== "string" || !b.destination) {
+      // A partially restored profile may have lost only this mode's binding.
+      // Do not invent a destination or prevent the independent mode from running.
+      drains.set(mode,{pump:async()=>({status:'binding-unavailable'})});
+      continue;
+    }
     drains.set(mode,createGuestStartDrain({db:b.db,destination:b.destination,send,mode,enabled:true,reviewedIndexedOnly}));
   }
   const ordinary=new Set(['boot','online','foreground','heartbeat','playable']);
