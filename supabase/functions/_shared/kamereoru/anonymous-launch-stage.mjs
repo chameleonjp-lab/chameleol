@@ -86,6 +86,18 @@ export function createAnonymousBatchEdge({allowedOrigin,admit,intake,enabled=ENA
         return reply(200,{status:'accepted',ok:true,modeId,acceptedThrough:r.acceptedThrough,acknowledged:a,
           ...(a.length<batch.launches.length?{retryAfterSeconds:Number.isSafeInteger(r.retryAfterSeconds) && r.retryAfterSeconds>=1 && r.retryAfterSeconds<=900 ? r.retryAfterSeconds : 60}:{})});
       }
+      // The only actionable permanent rejection is a proven earlier date in this packet.
+      if(code===422 && r.code==='before_rollout') {
+        const cursor=r.acceptedThrough, slot=r.rejectedSlot, cutoff=r.firstPlayDay;
+        const index=slot-batch.from;
+        if(!Number.isSafeInteger(cursor)||cursor<batch.from-1||!ordinal(slot)||
+           cursor>=slot||index<0||index>=batch.launches.length||
+           typeof cutoff!=='string'||!dayValid(cutoff)||batch.launches[index].playDay>=cutoff||
+           batch.launches.slice(cursor-batch.from+1,index).some(row=>row.playDay<cutoff))
+          return reply(422,{status:'invalid'});
+        return reply(422,{status:'invalid',reason:'before_rollout',modeId:batch.scope===normal?'main':ta,
+          acceptedThrough:cursor,rejectedSlot:slot,firstPlayDay:cutoff});
+      }
       // Strip private DB details and retain only a validated retry duration.
       const after=Number.isSafeInteger(r.retryAfterSeconds)&&r.retryAfterSeconds>0&&r.retryAfterSeconds<=900
         ?r.retryAfterSeconds:(code===409||code===422?undefined:2);

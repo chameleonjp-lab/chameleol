@@ -73,7 +73,7 @@ DECLARE
  v_row record;
  v_uid uuid; v_existing_id uuid;
  v_version text; v_family text; v_day date;
- v_old bigint; v_cursor bigint;
+ v_old bigint; v_cursor bigint; v_outside_slot bigint; v_outside_cutoff date;
  v_minute timestamptz; v_used integer; v_extra integer:=0;
  v_normal private.kamereoru_launches%ROWTYPE; v_ta private.kamereoru_ta_launches%ROWTYPE;
  v_result jsonb; v_native_inserted boolean;
@@ -129,7 +129,10 @@ BEGIN
    IF v_existing_id IS DISTINCT FROM v_uid THEN RAISE EXCEPTION USING ERRCODE='KM409',MESSAGE='receipt_conflict'; END IF;
   ELSE
    IF NOT v_ctrl.accepting OR v_used+v_extra>=120 THEN EXIT; END IF;
-   IF v_day<v_ctrl.first_day THEN RAISE EXCEPTION USING ERRCODE='KM422',MESSAGE='day_outside_rollout'; END IF;
+   IF v_day<v_ctrl.first_day THEN
+    v_outside_slot:=v_row.seq; v_outside_cutoff:=v_ctrl.first_day;
+    RAISE EXCEPTION USING ERRCODE='KM424',MESSAGE='day_outside_rollout';
+   END IF;
    -- The TA legacy writer uses this same lock; the normal v1 writer instead
    -- relies on its unique index. Reusing exact dedicated insertion preserves same-mode dedupe.
    IF NOT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended(v_uid::text,0)) THEN
@@ -178,6 +181,9 @@ BEGIN
   'retryAfterSeconds',CASE WHEN jsonb_array_length(v_ack)<v_n THEN 60 ELSE NULL END);
 EXCEPTION WHEN lock_not_available OR serialization_failure OR deadlock_detected OR SQLSTATE 'KM503' THEN
  RETURN jsonb_build_object('status','retry','retryAfterSeconds',2);
+WHEN SQLSTATE 'KM424' THEN
+ RETURN jsonb_build_object('status','invalid','code','before_rollout',
+  'acceptedThrough',v_old,'rejectedSlot',v_outside_slot,'firstPlayDay',v_outside_cutoff);
 WHEN SQLSTATE 'KM409' THEN RETURN jsonb_build_object('status','conflict','code','receipt_conflict');
 WHEN SQLSTATE 'KM403' OR SQLSTATE 'KM422' OR datetime_field_overflow OR invalid_datetime_format THEN
  RETURN jsonb_build_object('status','invalid','code','bad_receipt');
