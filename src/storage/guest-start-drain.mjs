@@ -1,3 +1,4 @@
+import {planGuestRolloutRecovery} from './guest-rollout-recovery.mjs';
 import {readyKey,readyPrefix} from './guest-ready-index.mjs';
 // Standalone local candidate, not imported or configured by the game.
 export const GUEST_DRAIN_ENABLED = false;
@@ -48,7 +49,10 @@ function normalizeReply(envelope) {
     integer(body?.retryAfterSeconds,1,900)?body.retryAfterSeconds:0);
   if(httpStatus===200&&body?.status==='accepted')return {...body,retryAfterSeconds:advised};
   if(httpStatus===409&&body?.status==='conflict')return {status:'conflict'};
-  if(httpStatus===422&&body?.status==='invalid')return {status:'invalid'};
+  if(httpStatus===422&&body?.status==='invalid'){
+    const {reason,modeId,acceptedThrough,rejectedSlot,firstPlayDay}=body;
+    return {status:'invalid',reason,modeId,acceptedThrough,rejectedSlot,firstPlayDay};
+  }
   return {status:'retry',retryAfterSeconds:advised};
 }
 function exactQueued(owned, slot, mode, destination, producer, ordinal) {
@@ -81,9 +85,13 @@ export function createGuestStartDrain({db,mode,destination,send,clock=Date.now,u
     return txWork(db,async(kv,old)=>{
       const t=now(), m=await read(kv,metaKey)??{producerId:freshId(),total:0,acked:0,due:0,attempt:0};
       if(!UUID.test(m.producerId)||!integer(m.total)||!integer(m.acked,0,m.total))return {status:'held'};
-      if(m.held)return {status:'held'};
+      const flow=m.recovery;
+      if(m.held && !(m.held==='rollout-recovery'&&flow))return {status:'held'};
+      if(flow&&(!integer(flow.localAck,m.acked,m.total)||!integer(flow.skipped,0,flow.localAck-m.acked)||
+        (flow.prefix!==undefined&&!integer(flow.prefix,1,LIMIT))))return {status:'held'};
+      const localAck=flow?.localAck??m.acked, skipped=flow?.skipped??0;
       if(m.lease&&m.lease.until>t)return {status:'leased'};
-      if(m.total>m.acked && (m.due>t && !(closing&&!m.attempt&&!m.lease&&!m.sent&&!(m.rateFloor>t))))return {status:'scheduled'};
+      if(m.total>localAck && (m.due>t && !(closing&&!m.attempt&&!m.lease&&!m.sent&&!(m.rateFloor>t))))return {status:'scheduled'};
       // Bounded by the pending-only prefix for this mode and destination.
       // Canonical pending -> queued, ordinal and pointer deletion must commit
       // together. Claim/settle never read unrelated history or erase receipts.
@@ -98,20 +106,20 @@ export function createGuestStartDrain({db,mode,destination,send,clock=Date.now,u
         if(!item||canonicalIndexKey!==indexKey||await read(old,item.launchId)||m.total===MAX_SEQ){
           m.held=true;return false;
         }
-        if(m.total===m.acked&&!m.sent&&!m.attempt)m.due=Math.max(m.rateFloor??0,Math.min(t+MINUTE,value.becamePlayableAt+MINUTE));
+        if(m.total===localAck&&!m.sent&&!m.attempt)m.due=Math.max(m.rateFloor??0,Math.min(t+MINUTE,value.becamePlayableAt+MINUTE));
         await put(kv,seqKey(++m.total),{item,key});
         const {id:_,...owned}=value;
         await put(kv,key,{...owned,state:'queued',producerId:m.producerId,ordinal:m.total});
         await request(kv.delete(indexKey));
         return ++assigned<LIMIT;
       });
-      if(m.held){await put(kv,metaKey,m);return {status:'held'};}
-      if(m.total===m.acked)return {status:'idle'};
+      if(m.held===true){await put(kv,metaKey,m);return {status:'held'};}
+      if(m.total===localAck)return {status:'idle'};
       if(m.due>t&&!(closing&&!m.attempt&&!m.lease&&!m.sent&&!(m.rateFloor>t))){
         await put(kv,metaKey,m);return {status:'scheduled'};
       }
-      const from=m.acked+1, launches=[];
-      for(let i=from;i<=Math.min(m.total,from+LIMIT-1);i++){
+      const localFrom=localAck+1, from=localFrom-skipped, launches=[];
+      for(let i=localFrom;i<=Math.min(m.total,localFrom+(flow?.prefix??LIMIT)-1);i++){
         const slot=await read(kv,seqKey(i));
         const owned=slot&&await read(kv,slot.key);
         if(!slot?.item||!exactQueued(owned,slot,mode,destination,m.producerId,i)||await read(old,slot.item.launchId)){
@@ -123,30 +131,53 @@ export function createGuestStartDrain({db,mode,destination,send,clock=Date.now,u
       m.lease={id:lease,until:t+LEASE,from,length:launches.length};
       m.sent=true;
       await put(kv,metaKey,m);
-      return {status:'claimed',lease,body:{producerId:m.producerId,from,total:m.total,launches}};
+      return {status:'claimed',lease,body:{producerId:m.producerId,from,total:m.total-skipped,launches}};
     });
   }
   async function settle(c,response) {
     return txWork(db,async(kv,old)=>{
       const m=await read(kv,metaKey),t=now();
+      const flow=m?.recovery, localAck=flow?.localAck??m?.acked, skipped=flow?.skipped??0;
       if(!m||m.lease?.id!==c.lease||m.producerId!==c.body.producerId||
-         m.acked+1!==c.body.from||m.lease.from!==c.body.from||m.lease.length!==c.body.launches.length)return {status:'stale'};
+         localAck-skipped+1!==c.body.from||m.lease.from!==c.body.from||m.lease.length!==c.body.launches.length)return {status:'stale'};
       delete m.lease;
+      const action=planGuestRolloutRecovery(response,c,localAck-skipped,modeId);
+      if(action){
+        const next=flow??{localAck,skipped};
+        if(action.hold){
+          const ordinal=localAck+1, slot=await read(kv,seqKey(ordinal)), owned=slot&&await read(kv,slot.key);
+          if(slot?.item?.launchId!==action.hold||slot.item.playDay!==action.playDay||
+             !exactQueued(owned,slot,mode,destination,m.producerId,ordinal)||await read(old,action.hold))
+            throw Error('rollout local owner drift');
+          const {id:_,...rest}=owned;
+          await put(kv,slot.key,{...rest,state:'held-before-rollout'});
+          next.localAck++;next.skipped++;delete next.prefix;
+        }else next.prefix=action.sendPrefix;
+        // Previous builds still see a terminal hold and cannot emit remapped ordinals.
+        m.held='rollout-recovery';m.recovery=next;m.sent=false;m.attempt=0;
+        m.rateFloor=m.due=Math.max(m.rateFloor??0,t+MINUTE);
+        await put(kv,metaKey,m);return {status:'rollout-preserved'};
+      }
       if(validAck(response,c,modeId)){
         for(const ack of response.acknowledged){
-          const slot=await read(kv,seqKey(ack.seq)),owned=slot&&await read(kv,slot.key);
-          if(slot?.item?.launchId!==ack.launchId||!exactQueued(owned,slot,mode,destination,m.producerId,ack.seq)||
+          const localSeq=ack.seq+skipped;
+          const slot=await read(kv,seqKey(localSeq)),owned=slot&&await read(kv,slot.key);
+          if(slot?.item?.launchId!==ack.launchId||!exactQueued(owned,slot,mode,destination,m.producerId,localSeq)||
              await read(old,ack.launchId))
             throw Error('ack local owner drift');
           const {id:_,...rest}=owned;
           await put(kv,slot.key,{...rest,state:'acknowledged'});
         }
-        m.acked=response.acceptedThrough;m.attempt=0;m.sent=false;
+        if(flow){
+          flow.localAck=response.acceptedThrough+skipped;
+          if(flow.prefix){flow.prefix-=response.acknowledged.length;if(flow.prefix===0)delete flow.prefix;}
+        } else m.acked=response.acceptedThrough;
+        m.attempt=0;m.sent=false;
         m.due=t+Math.max(MINUTE,response.retryAfterSeconds*1000);
         // A newly captured row after a fully ACKed batch must not send before
         // this rate floor even if its original playable timestamp is older.
         m.rateFloor=m.due;
-        await put(kv,metaKey,m);return {status:'accepted',through:m.acked};
+        await put(kv,metaKey,m);return {status:'accepted',through:response.acceptedThrough};
       }
       if(response?.status==='conflict'||response?.status==='invalid'){
         m.held=true;await put(kv,metaKey,m);return {status:'held'};
