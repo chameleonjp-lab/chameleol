@@ -43,7 +43,14 @@ try{
    const {mode,body}=route.request().postDataJSON();sends.push({mode,body});
    const path=mode==='chameleol'?'/launch-batch':'/time-attack-launch-batch';
    const response=await bridge(new Request(orig+path,{method:'POST',headers:{origin:orig,'content-type':'application/json'},body:JSON.stringify(body)}));
-   return route.fulfill({json:{httpStatus:response.status,retryAfter:response.headers.get('retry-after'),body:await response.json()}});
+   const bodyResponse=await response.json();
+   // First normal write reaches the DB; its acknowledgement never reaches the browser.
+   if(sends.length===1){
+    assert.equal(response.status,200);
+    assert.equal(bodyResponse.acceptedThrough,1);
+    return route.fulfill({json:{httpStatus:503,body:{status:'retry'}}});
+   }
+   return route.fulfill({json:{httpStatus:response.status,retryAfter:response.headers.get('retry-after'),body:bodyResponse}});
 
   }
   return route.fulfill({body:markup,contentType:'text/html'});
@@ -54,18 +61,21 @@ try{
  const pump=(p,m,t)=>p.evaluate(([m,t])=>window.pump(m,t),[m,t]);
  await a.evaluate(rows=>window.seed(rows),rows.slice(0,1));
  assert.equal((await pump(a,n,rows[0].becamePlayableAt+10000)).status,'scheduled');
+ assert.equal((await pump(a,n,base)).status,'retry');
+ assert.equal((await one('select count(*)::int n from private.kamereoru_launches')).n,1);
+ assert.equal((await a.evaluate(id=>window.readRow(id),id(1))).state,'queued');
  await b.evaluate(rows=>window.seed(rows),rows.slice(1));
- assert.equal((await pump(a,n,base)).status,'rollout-preserved');
  assert.equal((await pump(b,ta,base)).status,'accepted');
  assert.equal((await pump(b,n,base+59999)).status,'scheduled');
- assert.equal((await pump(b,n,base+60000)).status,'accepted');
- assert.equal((await pump(a,n,base+120000)).status,'rollout-preserved');
+ assert.equal((await pump(b,n,base+60000)).status,'rollout-preserved');
+ assert.equal((await pump(a,n,base+120000)).status,'accepted');
+ assert.equal((await pump(a,n,base+180000)).status,'rollout-preserved');
  await a.reload();await a.waitForFunction(()=>window.pump);
- assert.equal((await pump(a,n,base+180000)).status,'accepted');
- assert.equal((await pump(b,n,base+240000)).status,'idle');
+ assert.equal((await pump(a,n,base+240000)).status,'accepted');
+ assert.equal((await pump(b,n,base+300000)).status,'idle');
  const ns=sends.filter(x=>x.mode===n).map(x=>x.body);
  assert.equal(new Set(ns.map(x=>x.producerId)).size,1);
- assert.deepEqual(ns.map(x=>[x.from,x.launches.map(y=>y.launchId)]),[[1,[id(1),id(2),id(3)]],[1,[id(1)]],[2,[id(2),id(3)]],[2,[id(3)]]]);
+ assert.deepEqual(ns.map(x=>[x.from,x.launches.map(y=>y.launchId)]),[[1,[id(1)]],[1,[id(1),id(2),id(3)]],[1,[id(1)]],[2,[id(2),id(3)]],[2,[id(3)]]]);
  const stored=await b.evaluate(ids=>Promise.all(ids.map(window.readRow)),[id(1),id(2),id(3),id(4)]);
  assert.deepEqual(stored.map(x=>x.state),['acknowledged','held-before-rollout','acknowledged','acknowledged']);
  assert.equal(stored[1].playDay,yesterday);
