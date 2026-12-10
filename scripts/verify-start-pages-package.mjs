@@ -1,0 +1,62 @@
+/** Read-only verification of a disposable Pages-shaped package; never publish it. */
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+
+const [before, candidate, commit] = process.argv.slice(2);
+assert.ok(before && candidate && /^[0-9a-f]{40}$/.test(commit ?? ''),
+  'usage: node scripts/verify-start-pages-package.mjs PREVIOUS_FOLDER CANDIDATE_FOLDER SOURCE_COMMIT');
+assert.notEqual(resolve(before), resolve(candidate), 'previous and candidate must be separate');
+const json = dir => JSON.parse(readFileSync(join(dir, 'release.json'), 'utf8'));
+const digest = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+const validPath = p => /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(\/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)*$/.test(p);
+const safeFile = (dir, path) => {
+  assert.ok(validPath(path), 'unexpected path: '+path);
+  for (const part of path.split('/')) {
+    dir = join(dir, part);
+    assert.ok(!lstatSync(dir).isSymbolicLink(), 'symlink not permitted: '+path);
+  }
+  assert.ok(lstatSync(dir).isFile(), 'expected file: '+path);
+  return dir;
+};
+const versions = dir => readdirSync(join(dir, 'v'), {withFileTypes:true}).map(entry => {
+  assert.ok(entry.isDirectory() && validPath(entry.name) && !entry.name.includes('/'), 'unexpected retained release');
+  return entry.name;
+}).sort();
+function* files(dir, base) {
+  for (const entry of readdirSync(join(dir, base), {withFileTypes:true})) {
+    const path = base+'/'+entry.name;
+    assert.ok(validPath(path) && !entry.isSymbolicLink(), 'unexpected retained file: '+path);
+    if (entry.isDirectory()) yield* files(dir, path);
+    else if (entry.isFile()) yield path;
+    else assert.fail('unexpected retained entry: '+path);
+  }
+}
+const old = json(before), now = json(candidate);
+assert.equal(now.commit, commit, 'unexpected source commit');
+assert.equal(now.env, 'production');
+assert.equal(now.rankingApi, 'https://ranking-fixture.invalid/functions/v1/kamereoru', 'use fixture endpoint only');
+assert.equal(now.preferredRankedRulesVersion, old.preferredRankedRulesVersion);
+for (const key of ['available','enabled']) assert.equal(now.timeAttack[key], old.timeAttack[key], 'Time Attack flag: '+key);
+const earlier = versions(before);
+assert.ok(earlier.length > 0 && earlier.includes(old.assetVersion) && !earlier.includes(now.assetVersion));
+assert.deepEqual([...now.keptVersions].sort(), earlier);
+assert.deepEqual(versions(candidate), [...earlier, now.assetVersion].sort());
+const entries = Object.entries(now.files);
+assert.ok(entries.length > 0);
+const current = 'v/'+now.assetVersion;
+assert.ok(Object.hasOwn(now.files, current+'/src/storage/guest-start-drain.mjs'), 'missing start receipt recovery script');
+assert.ok(readFileSync(safeFile(candidate,'index.html'),'utf8').includes(current+'/'), 'entry selects wrong release');
+for (const [path, expected] of entries) assert.equal(digest(safeFile(candidate, path)), expected, 'manifest hash mismatch: '+path);
+let retainedFiles = 0;
+for (const name of earlier) {
+  const base = 'v/'+name;
+  const original = [...files(before, base)].sort();
+  assert.deepEqual([...files(candidate, base)].sort(), original, 'old release file set changed: '+name);
+  for (const path of original) {
+    assert.equal(digest(safeFile(candidate, path)), digest(safeFile(before, path)), 'old release file changed: '+path);
+    retainedFiles++;
+  }
+}
+console.log(JSON.stringify({source:commit, previousSource:old.commit, candidate:now.assetVersion, retainedVersions:earlier.length, retainedFiles, manifestFiles:entries.length, fixtureOnly:true}));
