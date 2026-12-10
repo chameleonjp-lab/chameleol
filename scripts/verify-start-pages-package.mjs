@@ -47,7 +47,19 @@ const entries = Object.entries(now.files);
 assert.ok(entries.length > 0);
 const current = 'v/'+now.assetVersion;
 assert.ok(Object.hasOwn(now.files, current+'/src/storage/guest-start-drain.mjs'), 'missing start receipt recovery script');
-assert.ok(readFileSync(safeFile(candidate,'index.html'),'utf8').includes(current+'/'), 'entry selects wrong release');
+for (const [path, app] of [['index.html', './'+current+'/src/app.js'], [current+'/index.html','./src/app.js']]) {
+  assert.ok(Object.hasOwn(now.files,path), 'entry missing from manifest: '+path);
+  const html=readFileSync(safeFile(candidate,path),'utf8');
+  for (const [name,value] of Object.entries({
+    'kamereoru-api': now.rankingApi, 'kamereoru-commit': commit,
+    'kamereoru-time-attack': now.timeAttack.enabled?'1':'0',
+    'kamereoru-time-attack-available': now.timeAttack.available?'1':'0',
+  })) {
+    const actual=[...html.matchAll(new RegExp('<meta name="'+name+'" content="([^"]*)"\\s*/?>','g'))];
+    assert.deepEqual(actual.map(match=>match[1]),[value],'HTML metadata mismatch: '+path+' '+name);
+  }
+  assert.ok(html.includes('<script type="module" src="'+app+'"></script>'),'entry selects wrong release: '+path);
+}
 for (const [path, expected] of entries) assert.equal(digest(safeFile(candidate, path)), expected, 'manifest hash mismatch: '+path);
 let retainedFiles = 0;
 for (const name of earlier) {
