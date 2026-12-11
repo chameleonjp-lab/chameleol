@@ -59,17 +59,21 @@ for (const name of ['src/app.js','vendor/three.module.min.js']) {
 for (const [path, base] of [['index.html', './'+current+'/'], [current+'/index.html','./']]) {
   assert.ok(Object.hasOwn(now.files,path), 'entry missing from manifest: '+path);
   const html=readFileSync(safeFile(candidate,path),'utf8');
+  const active=html.replace(/<!--[\s\S]*?-->/g,'');
+  const heads=[...active.matchAll(/<head\s*>([\s\S]*?)<\/head\s*>/gi)];
+  assert.equal(heads.length,1,'expected one generated head: '+path);
+  const head=heads[0][1].replace(/<title\b[^>]*>[\s\S]*?<\/title\s*>/gi,'');
+  assert.ok(!/<(?:template|noscript|textarea|xmp|iframe|noembed|noframes|plaintext)\b/i.test(head),'unexpected inactive element in generated head: '+path);
   for (const [name,value] of Object.entries({
     'kamereoru-api': now.rankingApi, 'kamereoru-commit': commit,
     'kamereoru-time-attack': now.timeAttack.enabled?'1':'0',
     'kamereoru-time-attack-available': now.timeAttack.available?'1':'0',
   })) {
-    const actual=[...html.matchAll(new RegExp('<meta name="'+name+'" content="([^"]*)"\\s*/?>','g'))];
+    const actual=[...head.matchAll(new RegExp('<meta name="'+name+'" content="([^"]*)"\\s*/?>','g'))];
     assert.deepEqual(actual.map(match=>match[1]),[value],'HTML metadata mismatch: '+path+' '+name);
   }
   // Only this builder's generated entry format is accepted, not arbitrary HTML.
-  const active=html.replace(/<!--[\s\S]*?-->/g,'');
-  const scripts=[...active.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)];
+  const scripts=[...head.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)];
   assert.equal((active.match(/<script\b/gi)??[]).length,scripts.length,'unexpected or incomplete script entries: '+path);
   assert.deepEqual(scripts.map(match=>match[1].trim()),[
     'type="importmap"', 'type="module" src="'+base+'src/app.js"',
