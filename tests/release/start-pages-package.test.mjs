@@ -20,7 +20,7 @@ const scripts=(path)=>'<script type="importmap">'+JSON.stringify({imports:{three
   '<script type="module" src="'+path+'src/app.js"></script>';
 const entry=metas(api)+scripts('./v/'+current+'/');
 const digest = content => createHash('sha256').update(content).digest('hex');
-function fixture({ previous='old bytes', next=payload, extraOldFile=false, manifest={}, entryApi=api, extraCurrent=false, staleScript=false, wrongImport=false, commentOnly=false, staleMirror=false }={}) {
+function fixture({ previous='old bytes', next=payload, extraOldFile=false, manifest={}, entryApi=api, extraCurrent=false, staleScript=false, wrongImport=false, commentOnly=false, staleMirror=false, inertTemplate=false, inactiveMeta=false }={}) {
   const dir=mkdtempSync(join(tmpdir(),'pages-package-fixture-'));
   const before=join(dir,'before'), candidate=join(dir,'candidate');
   const put=(root,path,text)=>{
@@ -37,8 +37,11 @@ function fixture({ previous='old bytes', next=payload, extraOldFile=false, manif
   let rootEntry=entry.replace(api,entryApi);
   if(staleScript)rootEntry+='<script type="module" src="./v/'+old+'/src/app.js"></script>';
   if(wrongImport)rootEntry=rootEntry.replace('./v/'+current+'/vendor/','./v/'+old+'/vendor/');
+  if(inertTemplate)rootEntry='<template>'+rootEntry+'</template>';
+  if(inactiveMeta)rootEntry=rootEntry.replace(/<meta name="kamereoru-api"[^>]*>/, s=>'<!--'+s+'-->');
   if(commentOnly)rootEntry=rootEntry.replace(/<script type="module"[^>]*><\/script>/, s=>'<!--'+s+'-->');
-  const versioned=metas(api)+scripts('./');
+  rootEntry='<!doctype html><html><head>'+rootEntry+'</head><body></body></html>';
+  const versioned='<!doctype html><html><head>'+metas(api)+scripts('./')+'</head><body></body></html>';
   put(candidate,'index.html',rootEntry);
   put(candidate,'v/'+current+'/index.html',versioned);
   put(candidate,payloadPath,next);
@@ -73,6 +76,8 @@ for (const [name, data, reason] of [
   ['stale Three.js import map',{wrongImport:true},/wrong import map/],
   ['commented-only intended bootstrap',{commentOnly:true},/script entries/],
   ['stale versioned release metadata',{staleMirror:true},/versioned release manifest mismatch/],
+  ['bootstrap inside a template',{inertTemplate:true},/generated head/],
+  ['comment-only endpoint metadata',{inactiveMeta:true},/HTML metadata mismatch/],
   ['disabled Time Attack',{manifest:{timeAttack:{enabled:false,available:true}}},/Time Attack flag/],
 ]) {
   test('rejects '+name,()=>{
