@@ -16,9 +16,11 @@ const api = 'https://ranking-fixture.invalid/functions/v1/kamereoru';
 const metas = endpoint => '<meta name="kamereoru-api" content="'+endpoint+'" />' +
   '<meta name="kamereoru-commit" content="'+commit+'" />' +
   '<meta name="kamereoru-time-attack" content="1" /><meta name="kamereoru-time-attack-available" content="1" />';
-const entry = metas(api)+'<script type="module" src="./v/'+current+'/src/app.js"></script>';
+const scripts=(path)=>'<script type="importmap">'+JSON.stringify({imports:{three:path+'vendor/three.module.min.js'}})+'</script>'+
+  '<script type="module" src="'+path+'src/app.js"></script>';
+const entry=metas(api)+scripts('./v/'+current+'/');
 const digest = content => createHash('sha256').update(content).digest('hex');
-function fixture({ previous='old bytes', next=payload, extraOldFile=false, manifest={}, entryApi=api }={}) {
+function fixture({ previous='old bytes', next=payload, extraOldFile=false, manifest={}, entryApi=api, extraCurrent=false, staleScript=false, wrongImport=false, commentOnly=false, staleMirror=false, inertTemplate=false, inactiveMeta=false }={}) {
   const dir=mkdtempSync(join(tmpdir(),'pages-package-fixture-'));
   const before=join(dir,'before'), candidate=join(dir,'candidate');
   const put=(root,path,text)=>{
@@ -32,14 +34,29 @@ function fixture({ previous='old bytes', next=payload, extraOldFile=false, manif
   put(before,'v/'+old+'/index.html','old bytes');
   put(candidate,'v/'+old+'/index.html',previous);
   if (extraOldFile) put(candidate,'v/'+old+'/extra.js','unexpected');
-  const rootEntry = entry.replace(api,entryApi);
-  const versioned = metas(api)+'<script type="module" src="./src/app.js"></script>';
+  let rootEntry=entry.replace(api,entryApi);
+  if(staleScript)rootEntry+='<script type="module" src="./v/'+old+'/src/app.js"></script>';
+  if(wrongImport)rootEntry=rootEntry.replace('./v/'+current+'/vendor/','./v/'+old+'/vendor/');
+  if(inertTemplate)rootEntry='<template>'+rootEntry+'</template>';
+  if(inactiveMeta)rootEntry=rootEntry.replace(/<meta name="kamereoru-api"[^>]*>/, s=>'<!--'+s+'-->');
+  if(commentOnly)rootEntry=rootEntry.replace(/<script type="module"[^>]*><\/script>/, s=>'<!--'+s+'-->');
+  rootEntry='<!doctype html><html><head>'+rootEntry+'</head><body></body></html>';
+  const versioned='<!doctype html><html><head>'+metas(api)+scripts('./')+'</head><body></body></html>';
   put(candidate,'index.html',rootEntry);
   put(candidate,'v/'+current+'/index.html',versioned);
   put(candidate,payloadPath,next);
-  put(candidate,'release.json',JSON.stringify({...oldManifest,commit,env:'production',
+  const filePaths={'index.html':digest(rootEntry),['v/'+current+'/index.html']:digest(versioned),[payloadPath]:digest(payload)};
+  for(const path of ['src/app.js','vendor/three.module.min.js']){
+    const target='v/'+current+'/'+path;
+    put(candidate,target,'/* '+path+' */');
+    filePaths[target]=digest('/* '+path+' */');
+  }
+  if(extraCurrent)put(candidate,'v/'+current+'/src/old-bootstrap.js','/* stale */');
+  const serialized=JSON.stringify({...oldManifest,commit,env:'production',
     assetVersion:current,rankingApi:'https://ranking-fixture.invalid/functions/v1/kamereoru',
-    keptVersions:[old],files:{'index.html':digest(rootEntry),['v/'+current+'/index.html']:digest(versioned),[payloadPath]:digest(payload)},...manifest}));
+    keptVersions:[old],files:filePaths,...manifest});
+  put(candidate,'release.json',serialized);
+  put(candidate,'v/'+current+'/release.json',staleMirror?'{}':serialized);
   return spawnSync(process.execPath,[checker,before,candidate,commit],{encoding:'utf8'});
 }
 test('accepts verified bytes only from a fixture Pages package',()=>{
@@ -54,6 +71,13 @@ for (const [name, data, reason] of [
   ['unverified source',{manifest:{commit:'3'.repeat(40)}},/unexpected source commit/],
   ['live-like URL',{manifest:{rankingApi:'https://other.invalid/'}},/fixture endpoint only/],
   ['wrong endpoint in a correctly hashed HTML entry',{entryApi:'https://other.invalid/'},/HTML metadata mismatch.*kamereoru-api/],
+  ['unlisted current-version file',{extraCurrent:true},/current release file set/],
+  ['second bootstrap from a prior release',{staleScript:true},/script entries/],
+  ['stale Three.js import map',{wrongImport:true},/wrong import map/],
+  ['commented-only intended bootstrap',{commentOnly:true},/script entries/],
+  ['stale versioned release metadata',{staleMirror:true},/versioned release manifest mismatch/],
+  ['bootstrap inside a template',{inertTemplate:true},/generated head/],
+  ['comment-only endpoint metadata',{inactiveMeta:true},/HTML metadata mismatch/],
   ['disabled Time Attack',{manifest:{timeAttack:{enabled:false,available:true}}},/Time Attack flag/],
 ]) {
   test('rejects '+name,()=>{
