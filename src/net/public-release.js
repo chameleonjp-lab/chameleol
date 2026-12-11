@@ -6,6 +6,9 @@ function publicEntry(publicUrl, current) {
   if (!publicUrl) return null;
   try {
     const base = new URL(publicUrl);
+    if (base.origin === 'https://chameleonjp-lab.github.io' && current.origin === 'https://chameleonjp.com') {
+      base.host = current.host;
+    }
     if (base.protocol !== 'https:' || base.origin !== current.origin || base.username || base.password) return null;
     base.search = '';
     base.hash = '';

@@ -6,7 +6,7 @@ import { h, isolatedText } from './dom.js';
 import { createTimeAttackShare, isTimeAttackClear } from './time-attack-share.js';
 
 export const TIME_ATTACK_RANKING_URL =
-  'https://chameleonjp-lab.github.io/chameleonjp_lab/ranking.html?game=chameleol&tab=time-attack';
+  (globalThis.location?.origin === "https://chameleonjp.com" ? 'https://chameleonjp.com/chameleonjp_lab/ranking.html?game=chameleol&tab=time-attack' : 'https://chameleonjp-lab.github.io/chameleonjp_lab/ranking.html?game=chameleol&tab=time-attack');
 
 const TA_RANK_LIMIT = 30;
 
