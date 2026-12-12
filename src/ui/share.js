@@ -5,7 +5,8 @@ import { h } from './dom.js';
 
 const X_INTENT = 'https://x.com/intent/tweet';
 
-export const GAME_URL = 'https://chameleonjp-lab.github.io/chameleol/';
+export const GAME_URL = globalThis.location?.origin === 'https://chameleonjp.com'
+  ? 'https://chameleonjp.com/chameleol/' : 'https://chameleonjp-lab.github.io/chameleol/';
 
 export function formatRunMetrics(run) {
   const { locale, runRank, totalPlays, clearOrdinal } = run;
