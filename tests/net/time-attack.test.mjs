@@ -100,3 +100,29 @@ test('retry repairs a missing launch or a missing chunk instead of looping on co
     'time-attack-chunk', 'time-attack-complete']);
   assert.equal((await store.get('records', launch.id)).status, 'official');
 });
+
+for (const status of [429,503]) test('transport recovery does not bypass a saved '+status+' launch deadline',async t=>{
+  let now=10000;
+  t.mock.method(Date,'now',()=>now);
+  t.mock.method(globalThis,'setTimeout',()=>1);
+  t.mock.method(globalThis,'clearTimeout',()=>{});
+  const store=new TimeAttackMemoryStore();
+  const launch={id:'launch',destination:'ta',body:{launchId:'launch',playId:'p',modeId:MODE_ID}};
+  await store.put('launches',launch);
+  const requests=[];
+  const api={configured:true,destination:'ta',async post(path,body){
+    requests.push({path,body,time:now});
+    if(requests.length===1)throw new ApiError('slow',{retryable:true,status,retryAfterMs:600000});
+    return {...body,counted:true,modeId:MODE_ID};
+  }};
+  const fresh=()=>createTimeAttackOutbox(api,{stores:()=>[store],online:()=>true});
+  await fresh().flush();
+  assert.equal((await store.get('launches','launch')).nextAt,610000);
+  for(const time of [10001,609999]){now=time;await fresh().flush(true);}
+  assert.equal(requests.length,1);
+  now=610000;
+  await fresh().flush(true);
+  assert.deepEqual(requests,[10000,610000].map(time=>({path:'time-attack-launch',body:launch.body,time})));
+  await fresh().flush(true);
+  assert.equal(requests.length,2);
+});
