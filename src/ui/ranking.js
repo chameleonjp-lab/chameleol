@@ -4,7 +4,7 @@ import { h, isolatedText, clear } from './dom.js';
 import { t, formatNumber, formatPercent2 } from '../i18n/i18n.js';
 import { button } from './screens.js';
 
-const DETAIL_URL = 'https://chameleonjp-lab.github.io/chameleonjp_lab/ranking.html?game=chameleol';
+const DETAIL_URL = (globalThis.location?.origin === "https://chameleonjp.com" ? 'https://chameleonjp.com/chameleonjp_lab/ranking.html?game=chameleol' : 'https://chameleonjp-lab.github.io/chameleonjp_lab/ranking.html?game=chameleol');
 
 export function rankingLink(testid) {
   return h('a', { class: 'btn ranking-link', href: DETAIL_URL, 'data-testid': testid }, [
