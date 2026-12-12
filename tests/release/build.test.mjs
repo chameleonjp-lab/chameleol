@@ -161,3 +161,20 @@ test('a normal refresh of the official Pages build keeps time attack enabled and
   assert.equal(paused.timeAttack.enabled, false);
   assert.notEqual(build({ ...official, api: 'https://example.invalid/kamereoru' }).timeAttack.available, true);
 });
+
+test('custom domain keeps official time attack, explicit stops and the API restriction', () => {
+  const api = 'https://mlpnjgezrnhdxsxolyzj.supabase.co/functions/v1/kamereoru';
+  const publicUrl = 'https://chameleonjp.com/chameleol/';
+  const active = build({ api, publicUrl });
+  assert.equal(active.timeAttack.available, true);
+  assert.equal(active.timeAttack.enabled, true);
+  const html = readFileSync(join(root, 'dist/index.html'), 'utf8');
+  assert.ok(html.includes('rel="canonical" href="' + publicUrl + '"'));
+  assert.ok(html.includes('name="kamereoru-time-attack" content="1"'));
+  assert.equal(build({ api, publicUrl, taEnabled: '0' }).timeAttack.enabled, false);
+  assert.equal(build({ api, publicUrl, taAvailable: '0' }).timeAttack.available, false);
+  assert.equal(build({ api: 'https://example.invalid/kamereoru', publicUrl }).timeAttack.available, false);
+  for (const other of ['https://chameleonjp.com.example/chameleol/', 'https://chameleonjp.com/other/', publicUrl + '?debug=1']) {
+    assert.equal(build({ api, publicUrl: other }).timeAttack.enabled, false);
+  }
+});

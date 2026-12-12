@@ -33,7 +33,8 @@ const standalone = process.env.KAMEREORU_STANDALONE === '1';
 const manifest = JSON.parse(readFileSync(join(ROOT, 'ranking-manifest.json'), 'utf8'));
 // Keep subsequent official Pages refreshes live. Other destinations still opt in.
 const withoutTrailingSlash = value => value.replace(/\/+$/, '');
-const officialTimeAttack = withoutTrailingSlash(publicUrl) === withoutTrailingSlash(manifest.canonical_url)
+const officialGameUrls = new Set([withoutTrailingSlash(manifest.canonical_url), 'https://chameleonjp.com/chameleol']);
+const officialTimeAttack = officialGameUrls.has(withoutTrailingSlash(publicUrl))
   && withoutTrailingSlash(api) === 'https://mlpnjgezrnhdxsxolyzj.supabase.co/functions/v1/kamereoru';
 const timeAttackFlag = name => (process.env[name] || (officialTimeAttack ? '1' : '0')) === '1';
 const timeAttackAvailable = env === 'production' && Boolean(api) && timeAttackFlag('KAMEREORU_TA_AVAILABLE');
