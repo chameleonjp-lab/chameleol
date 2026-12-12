@@ -61,20 +61,26 @@ export function createTimeAttackOutbox(api, { stores, onRecord = () => {}, onlin
 
   function failed(row, error) {
     const failures = (row.failures ?? 0) + 1;
+    const serverDelay = Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0 ? error.retryAfterMs : 0;
     return { ...row, failures, permanent: !error.retryable,
-      nextAt: Date.now() + Math.max(error.retryAfterMs ?? 0,
+      nextAt: Date.now() + Math.max(serverDelay,
         BACKOFF_SECONDS[Math.min(failures - 1, BACKOFF_SECONDS.length - 1)] * 1000) };
   }
 
   async function send(store, table, row, work, force) {
     if (!online() || row.destination !== api.destination || row.permanent) return;
-    if (row.nextAt > Date.now() && (!force || row.limited)) { schedule(row.nextAt); return; }
+    // Old entries did not distinguish a server's 503 wait from local
+    // backoff. Honor their saved deadline; expedite only confirmed local delays.
+    if (row.nextAt > Date.now() && (!force || row.limited || row.localOnlyBackoff !== true)) {
+      schedule(row.nextAt); return;
+    }
     try {
       await work();
     } catch (error) {
       const latest = await store.get(table, row.id);
       if (!latest || latest.sent) return;
-      const deferred = { ...failed(latest, error), limited: error.status === 429 };
+      const limited = error.status === 429 || (Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0);
+      const deferred = { ...failed(latest, error), limited, localOnlyBackoff: !limited };
       if (table === 'outbox') {
         if (['missing_chunks', 'chunks_missing'].includes(error.code)) deferred.nextChunk = 0;
         if (error.code === 'launch_required') {
